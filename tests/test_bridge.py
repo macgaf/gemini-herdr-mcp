@@ -57,7 +57,7 @@ class SandboxBridgeTests(unittest.TestCase):
         daemon = HostBridgeDaemon(
             host_dispatcher.execute_tool_direct,
             bridge_dir=bridge_dir,
-            metadata={"version": "0.1.0"},
+            metadata={"version": "0.0.1"},
             poll_interval_sec=0.01,
         )
         thread = threading.Thread(target=daemon.serve_forever, daemon=True)

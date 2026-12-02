@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini-herdr-mcp"
-version = "0.1.0"
+version = "0.0.1"
 description = "Gemini-compatible MCP server (stdio + Streamable HTTP with OAuth 2.1 PKCE/DCR) for controlling local Herdr workspaces, panes, and coding agents."
 readme = "README.md"
 requires-python = ">=3.10"
