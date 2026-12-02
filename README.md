@@ -1,12 +1,12 @@
 # gemini-herdr-mcp
 
-专为 **Google Gemini App**（同时适配 macOS 端 **本地 MCP** 与跨端 **Cloud MCP**）以及 [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) 打造的本机 [Herdr](https://herdr.dev/) MCP 服务端。项目完整覆盖并增强自 [frysquint/herdr-mcp](https://github.com/frysquint/herdr-mcp)（参见 [Glama 工具目录](https://glama.ai/mcp/servers/frysquint/herdr-mcp)），让 Gemini 能够直接发现、启动、编排本机 Herdr 工作区中的 `codex`、`claude`、`agy` 等终端编码 Agent，并读取输出或监听实时状态事件。
+专为 **Google Gemini App**（同时适配 macOS 端 **本地 MCP** 与跨端 **Cloud MCP**）打造的本机 [Herdr](https://herdr.dev/) MCP 服务端。项目完整覆盖并增强自 [frysquint/herdr-mcp](https://github.com/frysquint/herdr-mcp)（参见 [Glama 工具目录](https://glama.ai/mcp/servers/frysquint/herdr-mcp)），让 Gemini 能够直接发现、启动、编排本机 Herdr 工作区中的 `codex`、`claude`、`agy` 等终端编码 Agent，并读取输出或监听实时状态事件。
 
 ## 核心特性
 
 - **零第三方依赖，纯标准库实现**：基于 Python 3.10+ 标准库编写，无需 `uv sync` 或虚拟环境下载外部包，彻底规避代理重签证书报错与 `.venv` 路径失效。
 - **原生穿透 Gemini macOS 全局沙盒**：通过 `scripts/build_standalone.py` 打包为无外部目录依赖的单文件 `zipapp`（安装至 `/opt/homebrew/bin/gemini-herdr-mcp`），配合后台 `launchd` 宿主桥接服务（`/private/tmp/gemini-herdr-mcp-bridge-<uid>`），解决 Gemini App「本地 MCP」沙盒拦截用户目录（`status 126: Operation not permitted`）与拦截 `~/.config/herdr/herdr.sock` 的问题（参考 [Gemini for macOS Local MCP Guide](https://aitolocal.com/gemini-mac-guide)）。
-- **100% 扁平化 Gemini 兼容 Schema**：全部 **44 个工具**严格剔除 Pydantic 常见的 `anyOf`、`oneOf`、`$defs` 与 `null` 联合类型，确保通过 [Gemini MCP 工具 Schema 清洗校验](https://geminicli.com/docs/tools/mcp-server/)，并完整标注 `readOnlyHint` 与 `destructiveHint` 权限提示。
+- **100% 扁平化 Gemini 兼容 Schema**：全部 **44 个工具**严格剔除 Pydantic 常见的 `anyOf`、`oneOf`、`$defs` 与 `null` 联合类型，确保通过 Gemini MCP 工具 Schema 清洗校验，并完整标注 `readOnlyHint` 与 `destructiveHint` 权限提示。
 - **单次调用完成面板绑定与复用（3 个高层宏工具）**：在原版 41 个原子工具基础上新增 `herdr_delegate_agent`（同名 Space 下 Agent 面板利旧/新建并投递读回）、`herdr_run_shell`（同名 Space 下专用 `gemini-shell` 面板利旧/新建并带退出码执行脚本）与 `agent_dispatch_and_read`，大幅减少客户端运行时确认次数。
 - **双模传输（`stdio` + `Streamable HTTP` & OAuth 2.1）**：除桌面本地 `stdio` 外，内置符合 [Google Connected Apps MCP 指南](https://developers.google.com/connected-apps/mcp) 与 [OAuth 2.1 实现规范](https://developers.google.com/connected-apps/mcp/oauth?hl=zh-cn) 的 Streamable HTTP 服务端（支持 `.well-known` 发现、RFC 7591 动态客户端注册、PKCE `S256`、终端 6 位一次性动态 PIN 配对与标准 `HTTP 302` 回调，参见 [302 回调兼容性说明](https://github.com/naoyagamiai/gemini-spark-mcp-oauth-compat)）。
 - **非阻塞惰性实时事件流（Event Tap）**：按需连接 [Herdr Socket API](https://herdr.dev/tui/docs/socket-api/) 订阅工作区/面板生命周期与 `pane.agent_status_changed` 事件，支持断线自动重连，绝不阻塞 MCP `initialize` 启动握手。
@@ -29,7 +29,7 @@
 └──────────────────────────────────────────────────────────────┘
 ```
 
-当在普通终端、[Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)、Claude Desktop 或 Cursor 等非沙盒宿主下运行时，`gemini-herdr-mcp` 会直接调用本机 `herdr` 与 `~/.config/herdr/herdr.sock`；当检测到自身处于 Gemini App 沙盒内无权直连套接字时，会自动无缝切换至 `launchd` 宿主桥接通道。
+当在普通终端、Claude Desktop 或 Cursor 等非沙盒宿主下运行时，`gemini-herdr-mcp` 会直接调用本机 `herdr` 与 `~/.config/herdr/herdr.sock`；当检测到自身处于 Gemini App 沙盒内无权直连套接字时，会自动无缝切换至 `launchd` 宿主桥接通道。
 
 ## 环境要求
 
@@ -82,9 +82,9 @@
    - 只读安全端点（可选）：`https://<machine>.<tailnet>.ts.net/mcp/readonly`
    - 若界面要求手动填写 OAuth 凭据，展开 **Advanced features** 填入终端打印的 `Pre-reg Client ID` 与 `Pre-reg Secret`；浏览器弹出配对页面时，输入终端实时输出的 **6 位一次性 PIN 码**点击 **Approve** 即可完成授权。
 
-### 方式三：接入 Gemini CLI / Claude Desktop / Cursor
+### 方式三：接入 Claude Desktop / Cursor 等通用 stdio 客户端
 
-在 `~/.gemini/settings.json`（参见 [Gemini CLI MCP 配置文档](https://geminicli.com/docs/tools/mcp-server/)）或对应客户端配置文件中添加：
+在对应客户端的 MCP 配置文件中添加：
 
 ```json
 {
