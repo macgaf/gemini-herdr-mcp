@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-herdr-mcp"
+version = "0.1.0"
+description = "Gemini-compatible MCP server (stdio + Streamable HTTP with OAuth 2.1 PKCE/DCR) for controlling local Herdr workspaces, panes, and coding agents."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "macgaffin" }
+]
+dependencies = []
+
+[project.scripts]
+gemini-herdr-mcp = "gemini_herdr_mcp.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
