@@ -43,7 +43,7 @@
 
 1. **在终端执行一键安装脚本**：
    ```bash
-   git clone <your-repo-url> ~/projects/gemini-herdr-mcp
+   git clone https://github.com/macgaf/gemini-herdr-mcp.git ~/projects/gemini-herdr-mcp
    cd ~/projects/gemini-herdr-mcp
    ./install.sh
    ```
