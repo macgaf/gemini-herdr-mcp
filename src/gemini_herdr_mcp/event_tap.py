@@ -296,6 +296,33 @@ class HerdrEventTap:
             subs.append({"type": "pane.agent_status_changed", "pane_id": pid})
         return subs
 
+    def _query_initial_panes(self, sock_path: Path) -> Set[str]:
+        """Fetch current pane IDs on a dedicated short-lived socket (Herdr closes RPC connections after 1 reply)."""
+        initial_panes: Set[str] = set()
+        probe: Optional[socket.socket] = None
+        try:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(5.0)
+            probe.connect(str(sock_path))
+            req_id = self._send_json_line(probe, "pane.list", {})
+            with probe.makefile("r", encoding="utf-8", errors="replace") as fobj:
+                line = fobj.readline()
+                if line:
+                    msg = json.loads(line)
+                    if msg.get("id") == req_id and "result" in msg:
+                        res = msg["result"]
+                        panes = res.get("panes", []) if isinstance(res, dict) else []
+                        for p in panes:
+                            if isinstance(p, dict) and p.get("pane_id"):
+                                initial_panes.add(str(p["pane_id"]))
+        finally:
+            if probe is not None:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+        return initial_panes
+
     def _run_loop(self) -> None:
         backoff = 0.5
         while not self._stop_event.is_set():
@@ -310,30 +337,26 @@ class HerdrEventTap:
                 continue
 
             sock: Optional[socket.socket] = None
+            reconnect_for_resub = False
             try:
+                initial_panes = self._query_initial_panes(sock_path)
+
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.settimeout(5.0)
                 sock.connect(str(sock_path))
-
-                # Query initial pane list over a quick request before subscribing
-                pane_list_id = self._send_json_line(sock, "pane.list", {})
-                fobj = sock.makefile("r", encoding="utf-8", errors="replace")
-                init_line = fobj.readline()
-                initial_panes: Set[str] = set()
-                if init_line:
-                    init_msg = json.loads(init_line)
-                    if init_msg.get("id") == pane_list_id and "result" in init_msg:
-                        res = init_msg["result"]
-                        panes = res.get("panes", []) if isinstance(res, dict) else []
-                        for p in panes:
-                            if isinstance(p, dict) and p.get("pane_id"):
-                                initial_panes.add(str(p["pane_id"]))
-
-                self._send_json_line(
+                sub_req_id = self._send_json_line(
                     sock,
                     "events.subscribe",
                     {"subscriptions": self._build_subscriptions(initial_panes)},
                 )
+                fobj = sock.makefile("r", encoding="utf-8", errors="replace")
+                ack_line = fobj.readline()
+                if not ack_line:
+                    raise ConnectionError("Herdr closed events.subscribe socket before acknowledgment")
+                ack_msg = json.loads(ack_line)
+                if ack_msg.get("id") == sub_req_id and "error" in ack_msg:
+                    raise RuntimeError(f"events.subscribe rejected: {ack_msg['error']}")
+
                 sock.settimeout(None)
 
                 with self._cond:
@@ -363,7 +386,6 @@ class HerdrEventTap:
                     if "event" in msg:
                         ev_kind = str(msg.get("event", ""))
                         ev_data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
-                        need_resub = False
                         with self._cond:
                             self._append_event_locked(ev_kind, ev_data)
                             norm_kind = ev_kind.replace(".", "_")
@@ -371,20 +393,13 @@ class HerdrEventTap:
                                 pid = str(ev_data["pane_id"])
                                 if pid not in self._subscribed_panes:
                                     self._subscribed_panes.add(pid)
-                                    need_resub = True
+                                    reconnect_for_resub = True
                             elif norm_kind == "pane_closed" and ev_data.get("pane_id"):
                                 pid = str(ev_data["pane_id"])
                                 self._subscribed_panes.discard(pid)
-                            current_panes = set(self._subscribed_panes)
-                        if need_resub:
-                            try:
-                                self._send_json_line(
-                                    sock,
-                                    "events.subscribe",
-                                    {"subscriptions": self._build_subscriptions(current_panes)},
-                                )
-                            except Exception as exc:
-                                logger.debug("Resubscribe failed: %s", exc)
+                        if reconnect_for_resub:
+                            # Reconnect cleanly with updated per-pane subscriptions
+                            break
             except Exception as exc:
                 with self._cond:
                     was_connected = self._connected
@@ -402,3 +417,5 @@ class HerdrEventTap:
                         sock.close()
                     except Exception:
                         pass
+            if reconnect_for_resub:
+                continue
