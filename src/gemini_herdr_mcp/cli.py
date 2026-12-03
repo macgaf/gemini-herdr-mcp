@@ -228,7 +228,7 @@ def _run_watch_agent(ns: argparse.Namespace) -> int:
         bridge_dir=bdir,
         until=until_states,
         after_ts=float(getattr(ns, "after_ts", 0.0) or 0.0),
-        min_activity_wait_ms=int(getattr(ns, "min_activity_wait_ms", 8_000) or 8_000),
+        min_activity_wait_ms=int(getattr(ns, "min_activity_wait_ms", 15_000) or 15_000),
         timeout_ms=int(getattr(ns, "watch_timeout_ms", 1_800_000) or 1_800_000),
         poll_ms=int(getattr(ns, "poll_ms", 250) or 250),
     )
@@ -278,8 +278,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_watch.add_argument(
         "--min-activity-wait-ms",
         type=int,
-        default=8_000,
-        help="Grace period in ms to observe working activity after --after-ts (default: 8000).",
+        default=15_000,
+        help="Grace period in ms to observe working activity after --after-ts (default: 15000).",
     )
     p_watch.add_argument(
         "--timeout-ms",

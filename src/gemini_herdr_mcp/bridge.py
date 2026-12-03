@@ -190,7 +190,7 @@ def watch_agent_state(
     bridge_dir: Optional[Path] = None,
     until: Iterable[str] = ("idle", "done", "blocked"),
     after_ts: float = 0.0,
-    min_activity_wait_ms: int = 8_000,
+    min_activity_wait_ms: int = 15_000,
     timeout_ms: int = 1_800_000,
     poll_ms: int = 250,
 ) -> Dict[str, Any]:
