@@ -9,7 +9,7 @@
 - **100% 扁平化 Gemini 兼容 Schema**：全部 **44 个工具**严格剔除 Pydantic 常见的 `anyOf`、`oneOf`、`$defs` 与 `null` 联合类型，确保通过 Gemini MCP 工具 Schema 清洗校验，并完整标注 `readOnlyHint` 与 `destructiveHint` 权限提示。
 - **单次调用完成面板绑定与复用（3 个高层宏工具）**：在原版 41 个原子工具基础上新增 `herdr_delegate_agent`（同名 Space 下 Agent 面板利旧/新建并投递读回）、`herdr_run_shell`（同名 Space 下专用 `gemini-shell` 面板利旧/新建并带退出码执行脚本）与 `agent_dispatch_and_read`，大幅减少客户端运行时确认次数。
 - **双模传输（`stdio` + `Streamable HTTP` & OAuth 2.1）**：除桌面本地 `stdio` 外，内置符合 [Google Connected Apps MCP 指南](https://developers.google.com/connected-apps/mcp) 与 [OAuth 2.1 实现规范](https://developers.google.com/connected-apps/mcp/oauth?hl=zh-cn) 的 Streamable HTTP 服务端（支持 `.well-known` 发现、RFC 7591 动态客户端注册、PKCE `S256`、终端 6 位一次性动态 PIN 配对与标准 `HTTP 302` 回调，参见 [302 回调兼容性说明](https://github.com/naoyagamiai/gemini-spark-mcp-oauth-compat)）。
-- **非阻塞惰性实时事件流（Event Tap）**：按需连接 [Herdr Socket API](https://herdr.dev/tui/docs/socket-api/) 订阅工作区/面板生命周期与 `pane.agent_status_changed` 事件，支持断线自动重连，绝不阻塞 MCP `initialize` 启动握手。
+- **实时事件镜像 + 沙盒安全监听（`watch-agent`）**：后台 `launchd` 桥接进程将 [Herdr Socket API](https://herdr.dev/tui/docs/socket-api/) 推送的 `pane.agent_status_changed` 事件毫秒级镜像写入 `/private/tmp/gemini-herdr-mcp-bridge-<uid>/agents.json`，配合 `gemini-herdr-mcp watch-agent` 沙盒只读监听与 Gemini 后台子任务接力，彻底消除长耗时任务（如 15 分钟深度复审）触发 MCP 短超时轮询、烧光步数配额的问题。
 
 ## 架构原理
 
@@ -105,7 +105,10 @@
 # 默认启动 MCP 服务（支持 --transport stdio | http | streamable-http）
 gemini-herdr-mcp --transport stdio
 
-# 诊断本机 herdr 二进制、套接字状态、宿主桥接心跳及工具加载数
+# 沙盒安全监听指定 Agent 面板状态镜像（到达 idle/done/blocked 立即退出，零 MCP 超时）
+gemini-herdr-mcp watch-agent <pane_id_or_name> --after-ts <unix_ts>
+
+# 诊断本机 herdr 二进制、套接字状态、宿主桥接心跳及 agents.json 镜像
 gemini-herdr-mcp doctor
 
 # 打印可直接粘贴的本地 MCP 与 Cloud MCP 配置模板

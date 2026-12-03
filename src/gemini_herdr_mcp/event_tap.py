@@ -47,9 +47,16 @@ BROADCAST_SUBSCRIPTION_TYPES: List[str] = [
 class HerdrEventTap:
     """Subscribes to Herdr's Unix domain socket without blocking MCP initialization."""
 
-    def __init__(self, config: ServerConfig, *, max_buffer: int = 500) -> None:
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        max_buffer: int = 500,
+        on_event: Optional[Any] = None,
+    ) -> None:
         self.config = config
         self.max_buffer = max_buffer
+        self._on_event = on_event
         self._cond = threading.Condition()
         self._buffer: Deque[Dict[str, Any]] = collections.deque()
         self._seq_counter = itertools.count(1)
@@ -270,6 +277,11 @@ class HerdrEventTap:
         self._latest_seq = seq
         self._oldest_seq = self._buffer[0]["seq"] if self._buffer else seq
         self._cond.notify_all()
+        if self._on_event is not None:
+            try:
+                self._on_event(record)
+            except Exception as exc:
+                logger.debug("Event listener callback failed: %s", exc)
         return record
 
     def _send_json_line(self, sock: socket.socket, method: str, params: Dict[str, Any]) -> str:

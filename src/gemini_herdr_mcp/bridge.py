@@ -1,4 +1,4 @@
-"""Sandbox-safe host IPC bridge over /private/tmp for Gemini for macOS Local MCP.
+"""Sandbox-safe host IPC bridge and real-time agent state mirror over /private/tmp.
 
 Gemini for macOS spawns Local MCP ('本地 MCP') processes inside an App Sandbox that:
 1. Blocks reading user project folders such as ~/git_local/... (causing /bin/sh exit 126)
@@ -8,8 +8,9 @@ Gemini for macOS spawns Local MCP ('本地 MCP') processes inside an App Sandbox
 When installed via install.sh:
 - /opt/homebrew/bin/gemini-herdr-mcp is a standalone single-file zipapp executable.
 - A lightweight launchd agent runs `gemini-herdr-mcp bridge` natively on the macOS host,
-  watching /private/tmp/gemini-herdr-mcp-bridge-<uid>/ (mode 0700) and executing Herdr
-  CLI & Unix-socket Event Tap operations outside the sandbox.
+  watching /private/tmp/gemini-herdr-mcp-bridge-<uid>/ (mode 0700), executing Herdr CLI
+  requests outside the sandbox, and mirroring live `pane_agent_status_changed` events to
+  `/private/tmp/gemini-herdr-mcp-bridge-<uid>/agents.json` for zero-MCP-timeout watching.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, Optional, Set
 
 logger = logging.getLogger("gemini_herdr_mcp")
 
@@ -33,7 +34,12 @@ def default_bridge_dir(uid: Optional[int] = None) -> Path:
     return base / f"gemini-herdr-mcp-bridge-{effective_uid}"
 
 
+def default_agent_state_file(bridge_dir: Optional[Path] = None) -> Path:
+    return (bridge_dir or default_bridge_dir()) / "agents.json"
+
+
 def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
+    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     tmp = target.parent / f".{target.name}.{secrets.token_hex(4)}.tmp"
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -42,6 +48,256 @@ def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
     finally:
         os.close(fd)
     os.replace(tmp, target)
+
+
+class AgentStateMirror:
+    """Maintains an atomically updated `/private/tmp/.../agents.json` mirror from Herdr events."""
+
+    def __init__(
+        self,
+        *,
+        bridge_dir: Optional[Path] = None,
+        fetch_agents: Optional[Callable[[], Dict[str, Any]]] = None,
+    ) -> None:
+        self.bridge_dir = bridge_dir or default_bridge_dir()
+        self.state_file = default_agent_state_file(self.bridge_dir)
+        self._fetch_agents = fetch_agents
+        self._lock = threading.Lock()
+        self._agents_by_pane: Dict[str, Dict[str, Any]] = {}
+        self._latest_seq: int = 0
+        self._tap_connected: bool = False
+        self._refresh_pending = threading.Event()
+
+    def refresh_from_herdr(self) -> bool:
+        """Seed or resync the mirror from `herdr agent list`."""
+        if self._fetch_agents is None:
+            return False
+        try:
+            resp = self._fetch_agents()
+        except Exception as exc:
+            logger.debug("AgentStateMirror refresh failed: %s", exc)
+            return False
+
+        res = resp.get("result") if isinstance(resp, dict) else None
+        agents = res.get("agents") if isinstance(res, dict) else None
+        if not isinstance(agents, list):
+            return False
+
+        now = round(time.time(), 3)
+        with self._lock:
+            fresh: Dict[str, Dict[str, Any]] = {}
+            for ag in agents:
+                if not isinstance(ag, dict) or not ag.get("pane_id"):
+                    continue
+                pid = str(ag["pane_id"])
+                status = str(ag.get("agent_status") or ag.get("status") or "unknown")
+                prev = self._agents_by_pane.get(pid)
+                # Preserve existing updated_at if status hasn't changed so --after-ts stays accurate
+                prev_status = prev.get("agent_status") if prev else None
+                updated_at = (
+                    prev.get("updated_at", now)
+                    if prev is not None and prev_status == status
+                    else now
+                )
+                fresh[pid] = {
+                    "pane_id": pid,
+                    "name": ag.get("name"),
+                    "agent": ag.get("agent") or ag.get("kind"),
+                    "agent_status": status,
+                    "cwd": ag.get("cwd") or ag.get("foreground_cwd"),
+                    "updated_at": updated_at,
+                }
+            self._agents_by_pane = fresh
+            self._flush_locked(now)
+        return True
+
+    def on_event(self, record: Dict[str, Any]) -> None:
+        """Instant event-driven update callback invoked by HerdrEventTap."""
+        ev_name = str(record.get("event") or "")
+        seq = int(record.get("seq") or 0)
+        ts = float(record.get("timestamp") or time.time())
+        data = record.get("data") if isinstance(record.get("data"), dict) else {}
+
+        with self._lock:
+            if seq > self._latest_seq:
+                self._latest_seq = seq
+
+            if ev_name == "tap_connected":
+                self._tap_connected = True
+                self._refresh_pending.set()
+                self._flush_locked(ts)
+                return
+
+            if ev_name == "tap_disconnected":
+                self._tap_connected = False
+                self._flush_locked(ts)
+                return
+
+            if ev_name == "pane_agent_status_changed":
+                pid = str(data.get("pane_id") or "").strip()
+                status = str(data.get("agent_status") or "").strip()
+                if pid and status:
+                    entry = dict(self._agents_by_pane.get(pid, {"pane_id": pid}))
+                    if data.get("agent"):
+                        entry["agent"] = data.get("agent")
+                    if data.get("name"):
+                        entry["name"] = data.get("name")
+                    entry["agent_status"] = status
+                    entry["updated_at"] = round(ts, 3)
+                    entry["seq"] = seq
+                    self._agents_by_pane[pid] = entry
+                    self._flush_locked(ts)
+                return
+
+            if ev_name == "pane_closed":
+                pid = str(data.get("pane_id") or "").strip()
+                if pid and pid in self._agents_by_pane:
+                    self._agents_by_pane.pop(pid, None)
+                    self._flush_locked(ts)
+                return
+
+            if ev_name in ("pane_agent_detected", "pane_created", "pane_updated"):
+                self._refresh_pending.set()
+
+    def consume_refresh_request(self) -> bool:
+        if self._refresh_pending.is_set():
+            self._refresh_pending.clear()
+            return True
+        return False
+
+    def _flush_locked(self, now: float) -> None:
+        by_name: Dict[str, str] = {}
+        for pid, info in self._agents_by_pane.items():
+            nm = info.get("name")
+            if isinstance(nm, str) and nm.strip():
+                by_name[nm.strip()] = pid
+        payload = {
+            "updated_at": round(now, 3),
+            "latest_seq": self._latest_seq,
+            "tap_connected": self._tap_connected,
+            "agents_by_pane": self._agents_by_pane,
+            "agents_by_name": by_name,
+        }
+        try:
+            _atomic_write_json(self.state_file, payload)
+        except Exception as exc:
+            logger.debug("Failed flushing agent state mirror %s: %s", self.state_file, exc)
+
+
+def watch_agent_state(
+    target: str,
+    *,
+    bridge_dir: Optional[Path] = None,
+    until: Iterable[str] = ("idle", "done", "blocked"),
+    after_ts: float = 0.0,
+    min_activity_wait_ms: int = 8_000,
+    timeout_ms: int = 1_800_000,
+    poll_ms: int = 250,
+) -> Dict[str, Any]:
+    """Sandbox-safe local watcher that blocks on `agents.json` until target settles.
+
+    Never touches `~/.config/herdr/herdr.sock` or network; reads only `/private/tmp/...`.
+    """
+    bdir = bridge_dir or default_bridge_dir()
+    client = HostBridgeClient(bridge_dir=bdir)
+    state_file = default_agent_state_file(bdir)
+    target_states: Set[str] = {s.strip().lower() for s in until if s.strip()}
+    if not target_states:
+        target_states = {"idle", "done", "blocked"}
+
+    started_mono = time.monotonic()
+    deadline_mono = started_mono + max(0.2, timeout_ms / 1000.0)
+    activity_deadline_mono = started_mono + max(0.0, min_activity_wait_ms / 1000.0)
+    poll_sec = max(0.05, min(poll_ms / 1000.0, 2.0))
+
+    saw_working = False
+    last_snapshot: Optional[Dict[str, Any]] = None
+
+    while True:
+        if not client.is_alive():
+            return {
+                "ok": False,
+                "error": {
+                    "code": "host_bridge_not_running",
+                    "message": (
+                        f"Host bridge heartbeat in {bdir} is missing or stale. "
+                        "Run install.sh to start the background host bridge."
+                    ),
+                },
+            }
+
+        if state_file.exists():
+            try:
+                doc = json.loads(state_file.read_text(encoding="utf-8"))
+                by_pane = doc.get("agents_by_pane") or {}
+                by_name = doc.get("agents_by_name") or {}
+                pane_id = target if target in by_pane else by_name.get(target)
+                entry = by_pane.get(pane_id) if pane_id else None
+
+                if isinstance(entry, dict):
+                    last_snapshot = entry
+                    status = str(entry.get("agent_status") or "unknown").lower()
+                    updated_at = float(entry.get("updated_at") or 0.0)
+
+                    if status == "working":
+                        saw_working = True
+
+                    # Always wake immediately if the agent hits an approval dialog
+                    if status == "blocked" and "blocked" in target_states:
+                        return {
+                            "ok": True,
+                            "matched": True,
+                            "needs_user_action": True,
+                            "target": target,
+                            "pane_id": pane_id,
+                            "status": status,
+                            "saw_working": saw_working,
+                            "elapsed_sec": round(time.monotonic() - started_mono, 2),
+                            "agent": entry,
+                        }
+
+                    if status in target_states:
+                        if after_ts <= 0.0:
+                            return {
+                                "ok": True,
+                                "matched": True,
+                                "needs_user_action": False,
+                                "target": target,
+                                "pane_id": pane_id,
+                                "status": status,
+                                "saw_working": saw_working,
+                                "elapsed_sec": round(time.monotonic() - started_mono, 2),
+                                "agent": entry,
+                            }
+                        # When after_ts is provided, require either observed working activity,
+                        # a post-submission status update, or completion of the initial grace window.
+                        if saw_working or updated_at > after_ts or time.monotonic() >= activity_deadline_mono:
+                            return {
+                                "ok": True,
+                                "matched": True,
+                                "needs_user_action": False,
+                                "target": target,
+                                "pane_id": pane_id,
+                                "status": status,
+                                "saw_working": saw_working,
+                                "elapsed_sec": round(time.monotonic() - started_mono, 2),
+                                "agent": entry,
+                            }
+            except Exception as exc:
+                logger.debug("watch_agent_state read retry: %s", exc)
+
+        if time.monotonic() >= deadline_mono:
+            return {
+                "ok": True,
+                "matched": False,
+                "timed_out": True,
+                "target": target,
+                "saw_working": saw_working,
+                "elapsed_sec": round(time.monotonic() - started_mono, 2),
+                "last_agent": last_snapshot,
+            }
+
+        time.sleep(poll_sec)
 
 
 class HostBridgeClient:
@@ -95,7 +351,6 @@ class HostBridgeClient:
                 },
             }
 
-        # Infer timeout from tool arguments when present (e.g. agent_prompt --wait / events_wait)
         arg_timeout = arguments.get("timeout_ms")
         effective_ms = int(arg_timeout) if isinstance(arg_timeout, int) and arg_timeout > 0 else (timeout_ms or 130_000)
         wait_sec = max(10.0, (effective_ms / 1000.0) + 10.0)
@@ -156,6 +411,8 @@ class HostBridgeDaemon:
         bridge_dir: Optional[Path] = None,
         metadata: Optional[Dict[str, Any]] = None,
         poll_interval_sec: float = 0.015,
+        state_mirror: Optional[AgentStateMirror] = None,
+        mirror_sync_interval_sec: float = 15.0,
     ) -> None:
         self.tool_executor = tool_executor
         self.bridge_dir = bridge_dir or default_bridge_dir()
@@ -164,6 +421,8 @@ class HostBridgeDaemon:
         self.heartbeat_file = self.bridge_dir / "heartbeat.json"
         self.metadata = metadata or {}
         self.poll_interval_sec = poll_interval_sec
+        self.state_mirror = state_mirror
+        self.mirror_sync_interval_sec = mirror_sync_interval_sec
         self._stop_event = threading.Event()
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="herdr-bridge-worker"
@@ -234,6 +493,14 @@ class HostBridgeDaemon:
             result_envelope = self.tool_executor(tool_name, arguments)
             resp_file = self.resp_dir / f"{req_id}.json"
             _atomic_write_json(resp_file, result_envelope)
+            if self.state_mirror is not None and tool_name in (
+                "agent_start",
+                "agent_rename",
+                "agent_prompt",
+                "herdr_delegate_agent",
+                "pane_close",
+            ):
+                self._pool.submit(self.state_mirror.refresh_from_herdr)
         finally:
             with self._lock:
                 self._in_flight.discard(name)
@@ -255,6 +522,7 @@ class HostBridgeDaemon:
         self.setup_dirs()
         last_hb = 0.0
         last_gc = time.time()
+        last_mirror_sync = 0.0
         logger.info("Host bridge daemon watching %s", self.bridge_dir)
 
         while not self._stop_event.is_set():
@@ -265,6 +533,13 @@ class HostBridgeDaemon:
                 except Exception as exc:
                     logger.warning("Heartbeat write failed: %s", exc)
                 last_hb = now
+
+            if self.state_mirror is not None and (
+                (now - last_mirror_sync >= self.mirror_sync_interval_sec)
+                or self.state_mirror.consume_refresh_request()
+            ):
+                last_mirror_sync = now
+                self._pool.submit(self.state_mirror.refresh_from_herdr)
 
             if now - last_gc >= 60.0:
                 self._gc_stale_files()

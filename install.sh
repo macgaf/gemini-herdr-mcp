@@ -125,11 +125,26 @@ fi
 chmod 644 "${PLIST_PATH}"
 
 run_as_real_user launchctl bootout "gui/${REAL_UID}/${LABEL}" 2>/dev/null || true
+# Wait briefly for launchd to finish unloading the previous job to avoid error 5 races
+UNLOAD_WAIT=0
+while [[ "${UNLOAD_WAIT}" -lt 12 ]]; do
+  if ! run_as_real_user launchctl print "gui/${REAL_UID}/${LABEL}" >/dev/null 2>&1; then
+    break
+  fi
+  UNLOAD_WAIT=$((UNLOAD_WAIT + 1))
+  sleep 0.2
+done
+
 # Remove the previous heartbeat so the check below cannot mistake stale data
 # for a freshly started bridge.
 run_as_real_user rm -f "${BRIDGE_DIR}/heartbeat.json"
-run_as_real_user launchctl bootstrap "gui/${REAL_UID}" "${PLIST_PATH}"
-run_as_real_user launchctl kickstart -k "gui/${REAL_UID}/${LABEL}" 2>/dev/null || true
+if ! run_as_real_user launchctl bootstrap "gui/${REAL_UID}" "${PLIST_PATH}" 2>/dev/null; then
+  # If already loaded in gui domain, reload in place via kickstart -k
+  run_as_real_user launchctl enable "gui/${REAL_UID}/${LABEL}" 2>/dev/null || true
+  run_as_real_user launchctl kickstart -k "gui/${REAL_UID}/${LABEL}"
+else
+  run_as_real_user launchctl kickstart -k "gui/${REAL_UID}/${LABEL}" 2>/dev/null || true
+fi
 
 # Wait for a fresh heartbeat (not merely an old heartbeat file left by a
 # previous installation). The bridge refreshes this timestamp every 2 seconds.
@@ -163,6 +178,7 @@ if server_state == "running" and server.get("compatible") is True:
 print("  Herdr server: " + server_state)
 print("  Herdr socket: " + ("accessible" if d.get("direct_socket_accessible") else "not accessible"))
 print("  Host bridge: " + ("running" if d.get("host_bridge_alive") else "not confirmed"))
+print("  Agent mirror: " + ("ready (agents.json)" if d.get("agent_state_file_exists") else "pending"))
 print("  MCP tools: {0} ({1} read-only)".format(
     d.get("tool_count", 0), d.get("read_only_tool_count", 0)
 ))

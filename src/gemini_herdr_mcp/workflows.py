@@ -428,12 +428,22 @@ def delegate_to_agent(
         command_delay_sec=slash_delay_sec,
     )
 
+    submitted_at = round(time.time(), 3)
     prompt_cmd = ["agent", "prompt", target, prompt]
     if wait:
         prompt_cmd.extend(["--wait", "--timeout", str(timeout_ms)])
     prompt_resp = runner.run(prompt_cmd, timeout_ms=timeout_ms if wait else 30_000)
 
     if not wait:
+        from .bridge import default_agent_state_file
+
+        state_file = str(default_agent_state_file())
+        watch_bin = (
+            "/opt/homebrew/bin/gemini-herdr-mcp"
+            if Path("/opt/homebrew/bin/gemini-herdr-mcp").exists()
+            else "gemini-herdr-mcp"
+        )
+        watch_cmd = f"{watch_bin} watch-agent {shlex.quote(pane_id)} --after-ts {submitted_at}"
         return {
             "ok": True,
             "workspace_id": ws_id,
@@ -444,6 +454,9 @@ def delegate_to_agent(
             "reused_existing_panel": reused_existing,
             "session": session_sync,
             "waited": False,
+            "submitted_at": submitted_at,
+            "state_file": state_file,
+            "watch_command": watch_cmd,
             "submission": prompt_resp.get("result", prompt_resp),
         }
 

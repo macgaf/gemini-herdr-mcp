@@ -1,4 +1,4 @@
-"""CLI entrypoint for gemini-herdr-mcp (stdio + bridge + Streamable HTTP + doctor + print-config)."""
+"""CLI entrypoint for gemini-herdr-mcp (stdio + bridge + watch-agent + Streamable HTTP + doctor)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
-from .bridge import HostBridgeClient, HostBridgeDaemon, default_bridge_dir
+from .bridge import (
+    AgentStateMirror,
+    HostBridgeClient,
+    HostBridgeDaemon,
+    default_agent_state_file,
+    default_bridge_dir,
+    watch_agent_state,
+)
 from .cli_runner import HerdrCliError, HerdrCliRunner
 from .config import ServerConfig, detect_real_user_home
 from .event_tap import HerdrEventTap
@@ -103,6 +110,7 @@ def _run_doctor(config: ServerConfig) -> int:
     event_tap = HerdrEventTap(config)
     tools = build_herdr_tools(runner, event_tap)
     bridge_client = HostBridgeClient()
+    state_file = default_agent_state_file()
 
     report = {
         "version": __version__,
@@ -115,6 +123,8 @@ def _run_doctor(config: ServerConfig) -> int:
         "host_bridge_dir": str(default_bridge_dir()),
         "host_bridge_alive": bridge_client.is_alive(),
         "host_bridge_heartbeat": bridge_client.heartbeat_info(),
+        "agent_state_file": str(state_file),
+        "agent_state_file_exists": state_file.exists(),
         "tool_count": len(tools),
         "read_only_tool_count": sum(1 for t in tools if t.read_only),
     }
@@ -173,7 +183,8 @@ def _run_print_config(config: ServerConfig) -> int:
 
 def _run_bridge(config: ServerConfig) -> int:
     runner = HerdrCliRunner(config)
-    event_tap = HerdrEventTap(config)
+    mirror = AgentStateMirror(fetch_agents=lambda: runner.run(["agent", "list"]))
+    event_tap = HerdrEventTap(config, on_event=mirror.on_event)
     event_tap.ensure_started()
     tools = build_herdr_tools(runner, event_tap)
     host_dispatcher = McpDispatcher(
@@ -189,6 +200,7 @@ def _run_bridge(config: ServerConfig) -> int:
             "herdr_bin": config.herdr_bin,
             "socket_path": str(config.socket_path),
         },
+        state_mirror=mirror,
     )
 
     def _shutdown(_signum: int, _frame: object) -> None:
@@ -203,6 +215,29 @@ def _run_bridge(config: ServerConfig) -> int:
     finally:
         daemon.stop()
         event_tap.stop()
+
+
+def _run_watch_agent(ns: argparse.Namespace) -> int:
+    until_raw = str(getattr(ns, "until", "idle,done,blocked") or "idle,done,blocked")
+    until_states = [s.strip() for s in until_raw.split(",") if s.strip()]
+    bdir_arg = getattr(ns, "bridge_dir", None)
+    bdir = Path(os.path.expanduser(bdir_arg)) if bdir_arg else None
+
+    result = watch_agent_state(
+        str(ns.target),
+        bridge_dir=bdir,
+        until=until_states,
+        after_ts=float(getattr(ns, "after_ts", 0.0) or 0.0),
+        min_activity_wait_ms=int(getattr(ns, "min_activity_wait_ms", 8_000) or 8_000),
+        timeout_ms=int(getattr(ns, "watch_timeout_ms", 1_800_000) or 1_800_000),
+        poll_ms=int(getattr(ns, "poll_ms", 250) or 250),
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if not result.get("ok"):
+        return 2
+    if result.get("timed_out"):
+        return 124
+    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -224,6 +259,44 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     _add_common_flags(p_bridge)
 
+    p_watch = subparsers.add_parser(
+        "watch-agent",
+        help="Sandbox-safe local watcher that blocks on the bridge agents.json mirror until an agent settles.",
+    )
+    p_watch.add_argument("target", help="Agent pane_id (e.g. 'w1:p2') or unique agent name.")
+    p_watch.add_argument(
+        "--until",
+        default="idle,done,blocked",
+        help="Comma-separated settled states to match (default: idle,done,blocked).",
+    )
+    p_watch.add_argument(
+        "--after-ts",
+        type=float,
+        default=0.0,
+        help="Unix timestamp when the prompt was submitted (waits for working activity or post-submit transition).",
+    )
+    p_watch.add_argument(
+        "--min-activity-wait-ms",
+        type=int,
+        default=8_000,
+        help="Grace period in ms to observe working activity after --after-ts (default: 8000).",
+    )
+    p_watch.add_argument(
+        "--timeout-ms",
+        dest="watch_timeout_ms",
+        type=int,
+        default=1_800_000,
+        help="Maximum watch duration in ms (default: 1800000 = 30 min).",
+    )
+    p_watch.add_argument(
+        "--poll-ms",
+        type=int,
+        default=250,
+        help="Local file check interval in ms (default: 250).",
+    )
+    p_watch.add_argument("--bridge-dir", default=None, help="Optional override for bridge directory.")
+    p_watch.add_argument("--log-level", default="WARNING", help="Stderr log level.")
+
     p_doctor = subparsers.add_parser("doctor", help="Diagnose Herdr binary, socket path, and host bridge.")
     _add_common_flags(p_doctor)
 
@@ -242,6 +315,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if ns.subcommand == "bridge":
         return _run_bridge(config)
+
+    if ns.subcommand == "watch-agent":
+        return _run_watch_agent(ns)
 
     runner = HerdrCliRunner(config)
     event_tap = HerdrEventTap(config)

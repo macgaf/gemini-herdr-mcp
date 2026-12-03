@@ -1,7 +1,9 @@
-"""Unit and integration tests for the sandbox-safe HostBridgeDaemon & HostBridgeClient."""
+"""Unit and integration tests for the sandbox-safe HostBridgeDaemon, AgentStateMirror & watch-agent."""
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -12,7 +14,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from gemini_herdr_mcp.bridge import HostBridgeClient, HostBridgeDaemon
+from gemini_herdr_mcp.bridge import (
+    AgentStateMirror,
+    HostBridgeClient,
+    HostBridgeDaemon,
+    watch_agent_state,
+)
 from gemini_herdr_mcp.cli_runner import HerdrCliError
 from gemini_herdr_mcp.config import ServerConfig
 from gemini_herdr_mcp.event_tap import HerdrEventTap
@@ -70,7 +77,6 @@ class SandboxBridgeTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertTrue(client.is_alive(), "Host bridge heartbeat failed to start")
 
-            # Simulate Gemini Local MCP sandbox where ~/.config/herdr/herdr.sock raises EPERM
             sandbox_runner = FakeRunner(self.cfg)
             sandbox_runner.mock_responses["workspace list"] = HerdrCliError(
                 'Error: Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }',
@@ -107,6 +113,121 @@ class SandboxBridgeTests(unittest.TestCase):
             self.assertFalse(ag_resp["result"]["isError"], ag_resp)
             agents = ag_resp["result"]["structuredContent"]["result"]["agents"]
             self.assertEqual(agents[0]["name"], "codex-main")
+        finally:
+            daemon.stop()
+            thread.join(timeout=2.0)
+
+    def test_agent_state_mirror_and_watch_agent_event_transitions(self) -> None:
+        bridge_dir = Path(self.tmpdir.name) / "bridge_watch"
+        mirror = AgentStateMirror(
+            bridge_dir=bridge_dir,
+            fetch_agents=lambda: {
+                "ok": True,
+                "result": {
+                    "agents": [
+                        {
+                            "pane_id": "w1:p2",
+                            "name": "codex-reviewer",
+                            "agent": "codex",
+                            "agent_status": "idle",
+                        }
+                    ]
+                },
+            },
+        )
+        daemon = HostBridgeDaemon(
+            lambda _name, _args: {"ok": True},
+            bridge_dir=bridge_dir,
+            metadata={"version": "0.0.1"},
+            poll_interval_sec=0.02,
+            state_mirror=mirror,
+            mirror_sync_interval_sec=60.0,
+        )
+        thread = threading.Thread(target=daemon.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Wait for heartbeat and seeded agents.json
+            client = HostBridgeClient(bridge_dir=bridge_dir)
+            for _ in range(50):
+                if client.is_alive() and mirror.state_file.exists():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(client.is_alive())
+            self.assertTrue(mirror.state_file.exists())
+
+            submitted_at = time.time()
+
+            def emit_transitions() -> None:
+                time.sleep(0.12)
+                mirror.on_event(
+                    {
+                        "seq": 10,
+                        "timestamp": time.time(),
+                        "event": "pane_agent_status_changed",
+                        "data": {"pane_id": "w1:p2", "agent": "codex", "agent_status": "working"},
+                    }
+                )
+                time.sleep(0.15)
+                mirror.on_event(
+                    {
+                        "seq": 11,
+                        "timestamp": time.time(),
+                        "event": "pane_agent_status_changed",
+                        "data": {"pane_id": "w1:p2", "agent": "codex", "agent_status": "done"},
+                    }
+                )
+
+            emitter = threading.Thread(target=emit_transitions, daemon=True)
+            emitter.start()
+
+            res = watch_agent_state(
+                "codex-reviewer",
+                bridge_dir=bridge_dir,
+                after_ts=submitted_at,
+                min_activity_wait_ms=2000,
+                timeout_ms=5000,
+                poll_ms=50,
+            )
+            emitter.join(timeout=2.0)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["matched"])
+            self.assertEqual(res["pane_id"], "w1:p2")
+            self.assertEqual(res["status"], "done")
+            self.assertTrue(res["saw_working"])
+            self.assertFalse(res["needs_user_action"])
+
+            # Verify immediate exit on 'blocked' via standalone CLI subcommand
+            mirror.on_event(
+                {
+                    "seq": 12,
+                    "timestamp": time.time(),
+                    "event": "pane_agent_status_changed",
+                    "data": {"pane_id": "w1:p2", "agent": "codex", "agent_status": "blocked"},
+                }
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "gemini_herdr_mcp.cli",
+                    "watch-agent",
+                    "w1:p2",
+                    "--bridge-dir",
+                    str(bridge_dir),
+                    "--timeout-ms",
+                    "2000",
+                    "--poll-ms",
+                    "50",
+                ],
+                env={**__import__("os").environ, "PYTHONPATH": str(REPO_ROOT / "src")},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            parsed = json.loads(proc.stdout)
+            self.assertEqual(parsed["status"], "blocked")
+            self.assertTrue(parsed["needs_user_action"])
         finally:
             daemon.stop()
             thread.join(timeout=2.0)
