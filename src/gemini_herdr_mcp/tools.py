@@ -1454,13 +1454,14 @@ def build_herdr_tools(
     tools.append(
         ToolDefinition(
             name="herdr_run_shell",
-            title="Run Command or Script in Dedicated Project Shell Panel",
+            title="Run Command or Script in Dedicated Project Shell Tab",
             description=(
-                "One-shot workflow for executing commands or scripts in a dedicated reusable shell panel "
-                "(default label 'gemini-shell') inside the Herdr space matching 'project_name': stops with "
-                "'workspace_not_found' if the space does not exist; reuses the existing 'gemini-shell' panel if idle "
-                "(or stops with 'shell_panel_busy' if a foreground process is still running); splits and labels a "
-                "new 'gemini-shell' panel on first use; executes 'command' and returns 'exit_code' and output."
+                "One-shot workflow for executing commands or scripts in a dedicated standalone shell tab "
+                "(default label 'gemini-shell', never splitting the user's active tab) inside the Herdr space "
+                "matching 'project_name': stops with 'workspace_not_found' if the space does not exist; reuses "
+                "the shell pane inside the existing 'gemini-shell' tab if idle (or stops with 'shell_panel_busy' "
+                "if a foreground process is still running); creates a new background 'gemini-shell' tab on first "
+                "use; executes 'command' and returns 'exit_code' and output."
             ),
             input_schema=_schema(
                 {
@@ -1470,7 +1471,7 @@ def build_herdr_tools(
                     },
                     "command": {
                         "type": "string",
-                        "description": "Shell command or script invocation to run in the dedicated shell panel.",
+                        "description": "Shell command or script invocation to run in the dedicated shell tab.",
                     },
                     "cwd": {
                         "type": "string",
@@ -1478,7 +1479,7 @@ def build_herdr_tools(
                     },
                     "panel_label": {
                         "type": "string",
-                        "description": "Label of the reusable shell panel in that space (default 'gemini-shell').",
+                        "description": "Label of the dedicated shell tab and its root panel in that space (default 'gemini-shell').",
                     },
                     "wait": {
                         "type": "boolean",

@@ -525,7 +525,11 @@ def run_in_dedicated_shell(
     timeout_ms: int = 120_000,
     lines: int = 200,
 ) -> Dict[str, Any]:
-    """Single-call workflow for Dedicated reusable Shell panel in matching Space."""
+    """Single-call workflow for Dedicated reusable Shell tab/panel in matching Space.
+
+    Always isolates ``panel_label`` (default ``gemini-shell``) in its own standalone tab
+    via ``tab create --no-focus`` rather than splitting the user's current tab.
+    """
     ws, available = find_matching_workspace(runner, project_name, cwd)
     if ws is None:
         return {
@@ -544,6 +548,14 @@ def run_in_dedicated_shell(
     ws_id = str(ws["workspace_id"])
     ws_label = str(ws.get("label") or ws_id)
 
+    tabs_resp = runner.run(["tab", "list", "--workspace", ws_id])
+    ws_tabs = _extract_list(tabs_resp, "tabs")
+    matching_tab_ids = {
+        str(t.get("tab_id") or "")
+        for t in ws_tabs
+        if str(t.get("label") or "").strip() == panel_label and t.get("tab_id")
+    }
+
     panes_resp = runner.run(["pane", "list", "--workspace", ws_id])
     ws_panes = _extract_list(panes_resp, "panes")
 
@@ -557,17 +569,22 @@ def run_in_dedicated_shell(
     matching_shells = [
         p
         for p in ws_panes
-        if str(p.get("label") or "").strip() == panel_label
+        if str(p.get("tab_id") or "") in matching_tab_ids
         and str(p.get("pane_id") or "") not in agent_pane_ids
         and not p.get("agent")
     ]
+    matching_shells.sort(
+        key=lambda p: 0 if str(p.get("label") or "").strip() == panel_label else 1
+    )
 
     reused_existing = False
     pane_id: str
+    tab_id: Optional[str] = None
 
     if matching_shells:
         chosen = matching_shells[0]
         pane_id = str(chosen["pane_id"])
+        tab_id = str(chosen.get("tab_id") or "") or None
         is_idle, busy_procs = _check_shell_pane_idle(runner, pane_id)
         if not is_idle:
             return {
@@ -576,11 +593,12 @@ def run_in_dedicated_shell(
                     "code": "shell_panel_busy",
                     "workspace_id": ws_id,
                     "workspace_label": ws_label,
+                    "tab_id": tab_id,
                     "pane_id": pane_id,
                     "panel_label": panel_label,
                     "foreground_processes": busy_procs,
                     "message": (
-                        f"Dedicated shell panel '{panel_label}' ({pane_id}) in space '{ws_label}' "
+                        f"Dedicated shell tab '{panel_label}' ({pane_id}) in space '{ws_label}' "
                         "is still running a foreground process. Wait for it to finish before running another command."
                     ),
                     "recent_screen": _safe_preview_read(runner, pane_id=pane_id, is_agent=False),
@@ -588,23 +606,48 @@ def run_in_dedicated_shell(
             }
         reused_existing = True
     else:
-        anchor_id, direction, anchor_cwd = choose_split_anchor_and_direction(runner, ws, ws_panes)
-        effective_cwd = _norm_path(cwd) or anchor_cwd
+        fallback_cwd: Optional[str] = None
+        if ws_panes:
+            focused = [p for p in ws_panes if p.get("focused")]
+            ref_pane = focused[0] if focused else ws_panes[0]
+            fallback_cwd = str(ref_pane.get("cwd") or ref_pane.get("foreground_cwd") or "").strip() or None
+        effective_cwd = _norm_path(cwd) or fallback_cwd
 
-        split_cmd = ["pane", "split", "--pane", anchor_id, "--direction", direction, "--no-focus"]
+        tab_cmd = ["tab", "create", "--workspace", ws_id, "--label", panel_label, "--no-focus"]
         if effective_cwd:
-            split_cmd.extend(["--cwd", effective_cwd])
-        split_resp = runner.run(split_cmd)
-        split_res = split_resp.get("result", split_resp)
-        pane_obj = split_res.get("pane", split_res) if isinstance(split_res, dict) else {}
-        pane_id = str(pane_obj.get("pane_id") or "")
+            tab_cmd.extend(["--cwd", effective_cwd])
+        tab_resp = runner.run(tab_cmd)
+        tab_res = tab_resp.get("result", tab_resp)
+        tab_obj = tab_res.get("tab", tab_res) if isinstance(tab_res, dict) else {}
+        root_pane_obj = tab_res.get("root_pane", {}) if isinstance(tab_res, dict) else {}
+        pane_obj = tab_res.get("pane", {}) if isinstance(tab_res, dict) else {}
+
+        tab_id = str(
+            (tab_obj.get("tab_id") if isinstance(tab_obj, dict) else None)
+            or (tab_res.get("tab_id") if isinstance(tab_res, dict) else None)
+            or ""
+        ) or None
+        pane_id = str(
+            (root_pane_obj.get("pane_id") if isinstance(root_pane_obj, dict) else None)
+            or (pane_obj.get("pane_id") if isinstance(pane_obj, dict) else None)
+            or (tab_res.get("pane_id") if isinstance(tab_res, dict) else None)
+            or (tab_obj.get("active_pane_id") if isinstance(tab_obj, dict) else None)
+            or ""
+        )
+
+        if not pane_id and tab_id:
+            refreshed = _extract_list(runner.run(["pane", "list", "--workspace", ws_id]), "panes")
+            tab_panes = [p for p in refreshed if str(p.get("tab_id") or "") == tab_id and p.get("pane_id")]
+            if tab_panes:
+                pane_id = str(tab_panes[0]["pane_id"])
+
         if not pane_id:
             return {
                 "ok": False,
                 "error": {
-                    "code": "pane_split_failed",
-                    "message": "Failed to obtain new pane_id from herdr pane split.",
-                    "details": split_resp,
+                    "code": "tab_create_failed",
+                    "message": "Failed to obtain root pane_id from herdr tab create.",
+                    "details": tab_resp,
                 },
             }
         runner.run(["pane", "rename", pane_id, panel_label])
@@ -641,6 +684,7 @@ def run_in_dedicated_shell(
                 "ok": True,
                 "workspace_id": ws_id,
                 "workspace_label": ws_label,
+                "tab_id": tab_id,
                 "pane_id": pane_id,
                 "panel_label": panel_label,
                 "reused_existing_panel": reused_existing,
@@ -715,6 +759,7 @@ def run_in_dedicated_shell(
             "ok": True,
             "workspace_id": ws_id,
             "workspace_label": ws_label,
+            "tab_id": tab_id,
             "pane_id": pane_id,
             "panel_label": panel_label,
             "reused_existing_panel": reused_existing,

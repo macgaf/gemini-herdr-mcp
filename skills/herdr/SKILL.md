@@ -1,10 +1,10 @@
 ---
 name: herdr
-description: Route external coding agent tasks (claude, codex, agy, grok, etc.) and local script or shell command executions into project-matched Herdr panels via the connected Herdr MCP server in the Gemini desktop app, keeping agent session names synchronized 1:1 with the Gemini session title plus a 3-letter suffix and using in-turn chained event-mirror watching for long-running agent tasks without losing the desktop bridge. Use whenever the user asks to delegate work or reviews to claude, codex, agy, grok, or another CLI agent, asks to run a script, test suite, build, or terminal command on a local project, or mentions Herdr spaces or panels.
+description: Route external coding agent tasks (claude, codex, agy, grok, etc.) and local script or shell command executions into project-matched Herdr panels via the connected Herdr MCP server in the Gemini desktop app, keeping agent session names synchronized 1:1 with the Gemini session title plus a 3-letter suffix, isolating shell commands in a dedicated gemini-shell tab, and using in-turn chained event-mirror watching for long-running agent tasks without losing the desktop bridge. Use whenever the user asks to delegate work or reviews to claude, codex, agy, grok, or another CLI agent, asks to run a script, test suite, build, or terminal command on a local project, or mentions Herdr spaces or panels.
 ---
 # herdr
 
-Bind external coding agent delegation and local script execution in the Gemini desktop app to dedicated, reusable panels inside the matching Herdr project space, keeping every agent's session name synchronized with the current Gemini session name plus a 3-letter anti-collision code, prompting the user at most once per category per session, and waiting for long-running agent tasks directly inside the desktop turn via chained local event-mirror checks without triggering MCP short-timeout loops or losing Mac bridge access.
+Bind external coding agent delegation and local script execution in the Gemini desktop app to dedicated, reusable panels inside the matching Herdr project space, isolating script/command runs inside a dedicated standalone `gemini-shell` tab (never splitting the user's current tab), keeping every agent's session name synchronized with the current Gemini session name plus a 3-letter anti-collision code, prompting the user at most once per category per session, and waiting for long-running agent tasks directly inside the desktop turn via chained local event-mirror checks without triggering MCP short-timeout loops or losing Mac bridge access.
 
 ## When to Use
 
@@ -25,7 +25,7 @@ Bind external coding agent delegation and local script execution in the Gemini d
 Maintain two **separate** session-level routing decisions across the current conversation history:
 
 - **Decision A (External Agent Routing)**: Whether tasks for `claude`, `codex`, `agy`, `grok`, etc. run through Herdr panels.
-- **Decision B (Script / Shell Execution Routing)**: Whether local scripts, tests, and shell commands run through a Herdr shell panel.
+- **Decision B (Script / Shell Execution Routing)**: Whether local scripts, tests, and shell commands run through a dedicated Herdr `gemini-shell` tab.
 
 Follow these session memory rules strictly:
 
@@ -34,7 +34,7 @@ Follow these session memory rules strictly:
    - If the user already answered Decision B earlier in this session (or explicitly instructed in their prompt to run commands in Herdr), reuse Decision B silently for all subsequent script/command executions in this session.
    - Update a decision only if the user explicitly asks to change it mid-session.
 2. When Decision A has **not** yet been established in this session and an external agent task arises, first compute `session_name` per Step 3, then ask the user once (via `ask_question`) whether external agent tasks in this session should run through Herdr using that unified `session_name`.
-3. When Decision B has **not** yet been established in this session and a script or shell command needs to run, ask the user once (independently from Decision A, via `ask_question`) whether script and command executions in this session should run through a Herdr shell panel vs. Gemini's built-in command runner.
+3. When Decision B has **not** yet been established in this session and a script or shell command needs to run, ask the user once (independently from Decision A, via `ask_question`) whether script and command executions in this session should run through a dedicated Herdr `gemini-shell` tab vs. Gemini's built-in command runner.
 4. Keep pure file reads, searches, and edits (`client:view_file`, `client:grep_search`, `client:find_by_name`, `client:write_to_file`, `client:replace_file_content`) on native file tools rather than sending them to Herdr.
 
 ### 3. Establish Unified Cross-Agent `session_name` (`<GeminiTitle>-<3letters>`)
@@ -99,25 +99,27 @@ The host `launchd` bridge mirrors Herdr's live `pane_agent_status_changed` socke
 
 ### 6. Execute Scripts and Commands (When Decision B = Use Herdr)
 
-Keep all script executions bound to a single dedicated shell panel labeled `gemini-shell` inside the project's Herdr space:
+Keep all script and command executions bound to a **dedicated standalone tab** labeled `gemini-shell` (with its root shell panel also labeled `gemini-shell`) inside the project's Herdr space—**never split (`pane_split`) an existing tab** for `gemini-shell`:
 
 - **Preferred single-call path (`herdr_run_shell` available)**:
   Call `client:execute_mcp` (`ServerName`: the connected `herdr*` server name, `ToolName`: `"herdr_run_shell"`, `destructiveHint`: `false`) with `project_name`, `cwd`, `command`, `panel_label: "gemini-shell"`, and `wait: true` (set `wait: false` only for long-running background dev servers).
+  - Reuses the non-agent shell panel inside the existing `gemini-shell` tab, or creates a new standalone `gemini-shell` tab (`focus: false`) on first use without splitting the active tab.
   - If it returns `workspace_not_found`: stop and ask the user per Step 4.
   - If it returns `shell_panel_busy`: **stop and inform the user** that a foreground process is still running in `gemini-shell`; wait until it finishes before sending the next command.
 
 - **Atomic fallback path (if `herdr_run_shell` is not yet listed on the running MCP server)**:
   1. Verify the matching `workspace_id` via `workspace_list` (stop and ask if missing).
-  2. Call `pane_list` (`workspace_id`) and look for an existing non-agent pane with `label == "gemini-shell"`:
+  2. Call `tab_list` (`workspace_id`) and `pane_list` (`workspace_id`), and look for an existing tab with `label == "gemini-shell"` containing a non-agent shell pane:
      - If found: call `pane_process_info` (`pane_id`) to confirm no non-shell foreground job is running (stop and inform the user if busy), then reuse `pane_id`.
-     - If absent: call `pane_split` (`pane_id` in that space, `cwd`, `focus: false`) and immediately call `pane_rename` (`pane_id: <new_pane_id>`, `label: "gemini-shell"`).
+     - If absent (even if an older split `gemini-shell` pane exists inside another multi-pane tab): call `tab_create` (`workspace_id`, `cwd`, `label: "gemini-shell"`, `focus: false`) to open a dedicated tab, resolve its root `pane_id` (from `result.pane.pane_id` or via `pane_list` filtered by the new `tab_id`), and call `pane_rename` (`pane_id: <new_pane_id>`, `label: "gemini-shell"`). **Never call `pane_split` for `gemini-shell`.**
   3. Send the command with an exit-code sentinel via `pane_run`, wait on the sentinel via `pane_wait_output`, and read the output via `pane_read` (`source: "recent-unwrapped"`).
 
 ## Gotchas
 
+- **Dedicated tab for shell commands**: Always isolate `gemini-shell` in its own standalone tab via `tab_create` (`label: "gemini-shell"`, `focus: false`) rather than splitting the user's active tab with `pane_split`.
 - **Never use `invoke_subagent` for local Herdr tasks**: Gemini's background subagents and their automated wakeup turns execute in Google's cloud environment without the Mac desktop bridge (`client:*` / Local MCP). Always run `watch-agent` with 4x chained `command_status(WaitDurationSeconds: 45, waitForPreviousTools: true)` directly inside the desktop turn.
 - **Never poll MCP `agent_wait` / `events_wait` in a short loop**: Always dispatch with `wait: false` and watch `/private/tmp/gemini-herdr-mcp-bridge-<uid>/agents.json` via `gemini-herdr-mcp watch-agent`.
 - **Never pass `wait: true` on local TUI slash commands (`/new`, `/clear`, `/rename`)**: Those commands execute instantly inside the terminal UI without entering LLM `working` state, so `wait: true` would fail after 5 seconds with `agent_prompt_stalled`. Always submit slash commands with `wait: false`.
 - **Never clobber busy or blocked panels**: Sending input to an agent in `blocked` state fails with `agent_blocked`, and typing into a busy shell corrupts stdin. Always stop and report when the target panel is busy or waiting on an approval dialog.
-- **Preserve user focus**: Always keep `focus: false` when splitting panes so Herdr never steals terminal focus while the user is working.
+- **Preserve user focus**: Always keep `focus: false` when creating tabs or splitting panes so Herdr never steals terminal focus while the user is working.
 - **Avoid closing user topology**: Never call `pane_close`, `tab_close`, or `workspace_close` unless the user explicitly asks to close a specific item.

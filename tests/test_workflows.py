@@ -37,6 +37,15 @@ class StatefulHerdrMock(HerdrCliRunner):
                 "agent_status": "idle",
             }
         ]
+        self.tabs: List[Dict[str, Any]] = [
+            {
+                "tab_id": "w1:t1",
+                "workspace_id": "w1",
+                "label": "1",
+                "focused": True,
+                "pane_count": 1,
+            }
+        ]
         self.panes: List[Dict[str, Any]] = [
             {
                 "pane_id": "w1:p1",
@@ -49,6 +58,7 @@ class StatefulHerdrMock(HerdrCliRunner):
         ]
         self.agents: List[Dict[str, Any]] = []
         self.process_map: Dict[str, Dict[str, Any]] = {}
+        self.next_tab_idx = 2
         self.next_pane_idx = 2
         self.last_shell_output = ""
 
@@ -68,6 +78,35 @@ class StatefulHerdrMock(HerdrCliRunner):
 
         if argv[:2] == ["agent", "list"]:
             return {"ok": True, "result": {"agents": list(self.agents)}}
+
+        if argv[:2] == ["tab", "list"]:
+            return {"ok": True, "result": {"tabs": list(self.tabs)}}
+
+        if argv[:2] == ["tab", "create"]:
+            new_tab_id = f"w1:t{self.next_tab_idx}"
+            self.next_tab_idx += 1
+            new_pane_id = f"w1:p{self.next_pane_idx}"
+            self.next_pane_idx += 1
+            label = argv[argv.index("--label") + 1] if "--label" in argv else str(self.next_tab_idx - 1)
+            cwd = argv[argv.index("--cwd") + 1] if "--cwd" in argv else "/Users/macgaffin/git_local/svg-motion-forge"
+            new_tab = {
+                "tab_id": new_tab_id,
+                "workspace_id": "w1",
+                "label": label,
+                "focused": False,
+                "pane_count": 1,
+            }
+            new_pane = {
+                "pane_id": new_pane_id,
+                "tab_id": new_tab_id,
+                "label": None,
+                "cwd": cwd,
+                "focused": False,
+                "agent": None,
+            }
+            self.tabs.append(new_tab)
+            self.panes.append(new_pane)
+            return {"ok": True, "result": {"type": "tab_created", "tab": new_tab, "root_pane": new_pane}}
 
         if argv[:2] == ["pane", "list"]:
             return {"ok": True, "result": {"panes": list(self.panes)}}
@@ -295,22 +334,41 @@ class WorkflowMacroToolTests(unittest.TestCase):
         self.assertFalse(third["ok"])
         self.assertEqual(third["error"]["code"], "agent_busy_or_blocked")
 
-    def test_run_shell_creates_labeled_panel_reuses_and_stops_when_busy(self) -> None:
+    def test_run_shell_creates_dedicated_tab_reuses_and_stops_when_busy(self) -> None:
         miss = self._call("herdr_run_shell", {"project_name": "other-repo", "command": "pytest"})
         self.assertFalse(miss["ok"])
         self.assertEqual(miss["error"]["code"], "workspace_not_found")
 
+        # Even if a legacy split pane labeled 'gemini-shell' exists in another tab, ignore it and create a standalone tab.
+        self.mock.panes.append(
+            {
+                "pane_id": "w1:p99",
+                "tab_id": "w1:t1",
+                "label": "gemini-shell",
+                "cwd": "/Users/macgaffin/git_local/svg-motion-forge",
+                "focused": False,
+                "agent": None,
+            }
+        )
+        self.mock.calls.clear()
         r1 = self._call("herdr_run_shell", {"project_name": "svg-motion-forge", "command": "echo hi"})
         self.assertTrue(r1["ok"], r1)
         self.assertFalse(r1["reused_existing_panel"])
+        self.assertEqual(r1["tab_id"], "w1:t2")
         self.assertEqual(r1["pane_id"], "w1:p2")
         self.assertEqual(r1["panel_label"], "gemini-shell")
         self.assertEqual(r1["exit_code"], 0)
         self.assertEqual(r1["output"], "hello from herdr shell")
+        self.assertFalse(any(c[:2] == ["pane", "split"] for c in self.mock.calls))
+        tab_creates = [c for c in self.mock.calls if c[:2] == ["tab", "create"]]
+        self.assertEqual(len(tab_creates), 1)
+        self.assertIn("--no-focus", tab_creates[0])
+        self.assertIn("gemini-shell", tab_creates[0])
 
         r2 = self._call("herdr_run_shell", {"project_name": "svg-motion-forge", "command": "pytest -q"})
         self.assertTrue(r2["ok"], r2)
         self.assertTrue(r2["reused_existing_panel"])
+        self.assertEqual(r2["tab_id"], "w1:t2")
         self.assertEqual(r2["pane_id"], "w1:p2")
 
         self.mock.process_map["w1:p2"] = {
