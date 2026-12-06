@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -12,12 +15,13 @@ from typing import Any, Dict, List, Optional, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from gemini_herdr_mcp.bridge import watch_shell_job
 from gemini_herdr_mcp.cli_runner import HerdrCliRunner
 from gemini_herdr_mcp.config import ServerConfig
 from gemini_herdr_mcp.event_tap import HerdrEventTap
 from gemini_herdr_mcp.mcp_protocol import McpDispatcher
 from gemini_herdr_mcp.tools import build_herdr_tools
-from gemini_herdr_mcp.workflows import delegate_to_agent
+from gemini_herdr_mcp.workflows import delegate_to_agent, run_in_dedicated_shell
 
 
 class StatefulHerdrMock(HerdrCliRunner):
@@ -61,6 +65,7 @@ class StatefulHerdrMock(HerdrCliRunner):
         self.next_tab_idx = 2
         self.next_pane_idx = 2
         self.last_shell_output = ""
+        self.shell_completion_delay_sec: float = 0.0
 
     def run(
         self,
@@ -69,6 +74,7 @@ class StatefulHerdrMock(HerdrCliRunner):
         timeout_ms: Optional[int] = None,
         expect_json: bool = True,
         include_machine: bool = True,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         argv = list(args)
         self.calls.append(argv)
@@ -189,14 +195,26 @@ class StatefulHerdrMock(HerdrCliRunner):
 
         if argv[:2] == ["pane", "run"]:
             cmd_str = argv[3]
-            m = re.search(r"(/private/tmp/herdr-cmd-[a-f0-9]+\.sh|/tmp/herdr-cmd-[a-f0-9]+\.sh)", cmd_str)
-            if m and Path(m.group(1)).exists():
-                content = Path(m.group(1)).read_text(encoding="utf-8")
-                sm = re.search(r"(__HERDR_START_[a-f0-9]+__)", content)
-                em = re.search(r"(__HERDR_END_[a-f0-9]+:)", content)
-                start_tok = sm.group(1) if sm else ""
-                end_tok = em.group(1) if em else ""
-                self.last_shell_output = f"{start_tok}\nhello from herdr shell\n{end_tok}0__\n"
+            m_job = re.search(r"([^\s'\"]+/jobs/[a-zA-Z0-9_]+\.sh)", cmd_str)
+            if m_job:
+                sh_path = Path(m_job.group(1))
+                job_file = sh_path.with_suffix(".json")
+                log_file = sh_path.with_suffix(".log")
+                delay = self.shell_completion_delay_sec
+
+                def _complete_job() -> None:
+                    if delay > 0:
+                        time.sleep(delay)
+                    sh_path.unlink(missing_ok=True)
+                    log_file.write_text("hello from herdr shell\n", encoding="utf-8")
+                    doc = json.loads(job_file.read_text(encoding="utf-8")) if job_file.exists() else {}
+                    doc.update({"status": "done", "exit_code": 0, "finished_at": round(time.time(), 3)})
+                    job_file.write_text(json.dumps(doc), encoding="utf-8")
+
+                if delay > 0:
+                    threading.Thread(target=_complete_job, daemon=True).start()
+                else:
+                    _complete_job()
             return {"ok": True, "result": {}}
 
         if argv[:2] == ["pane", "wait-output"]:
@@ -211,6 +229,7 @@ class StatefulHerdrMock(HerdrCliRunner):
 class WorkflowMacroToolTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
+        self.bridge_dir = Path(self.tmpdir.name) / "bridge"
         self.cfg = ServerConfig(
             herdr_bin="/opt/homebrew/bin/herdr",
             socket_path=Path(self.tmpdir.name) / "herdr.sock",
@@ -257,7 +276,6 @@ class WorkflowMacroToolTests(unittest.TestCase):
         self.assertEqual(first["session"]["session_action"], "named_initial_session")
         self.assertEqual(first["session"]["commands_sent"], ["/rename motion-forge-001-kpx"])
 
-        # Same Gemini session -> reuses matching session without sending /new or /rename
         self.mock.calls.clear()
         second = delegate_to_agent(
             self.mock,
@@ -274,7 +292,6 @@ class WorkflowMacroToolTests(unittest.TestCase):
         self.assertEqual(len(prompt_calls), 1)
         self.assertIn("--wait", prompt_calls[0])
 
-        # New Gemini session ('motion-forge-002-zqw') on same codex panel -> sends /new (no --wait) + /rename (no --wait) + prompt (--wait)
         self.mock.calls.clear()
         switched = delegate_to_agent(
             self.mock,
@@ -298,7 +315,6 @@ class WorkflowMacroToolTests(unittest.TestCase):
         self.assertEqual(prompt_calls[1][3], "/rename motion-forge-002-zqw")
         self.assertIn("--wait", prompt_calls[2])
 
-        # Verify claude/agy use /clear instead of /new when switching session
         claude_init = delegate_to_agent(
             self.mock,
             project_name="svg-motion-forge",
@@ -321,7 +337,6 @@ class WorkflowMacroToolTests(unittest.TestCase):
             ["/clear", "/rename motion-forge-002-zqw"],
         )
 
-        # Mark codex working -> stops with agent_busy_or_blocked
         self.mock.agents[0]["agent_status"] = "working"
         third = delegate_to_agent(
             self.mock,
@@ -334,7 +349,7 @@ class WorkflowMacroToolTests(unittest.TestCase):
         self.assertFalse(third["ok"])
         self.assertEqual(third["error"]["code"], "agent_busy_or_blocked")
 
-    def test_run_shell_creates_dedicated_tab_reuses_and_stops_when_busy(self) -> None:
+    def test_run_shell_creates_dedicated_tab_reuses_and_hands_off_to_watch_shell(self) -> None:
         miss = self._call("herdr_run_shell", {"project_name": "other-repo", "command": "pytest"})
         self.assertFalse(miss["ok"])
         self.assertEqual(miss["error"]["code"], "workspace_not_found")
@@ -351,7 +366,12 @@ class WorkflowMacroToolTests(unittest.TestCase):
             }
         )
         self.mock.calls.clear()
-        r1 = self._call("herdr_run_shell", {"project_name": "svg-motion-forge", "command": "echo hi"})
+        r1 = run_in_dedicated_shell(
+            self.mock,
+            project_name="svg-motion-forge",
+            command="echo hi",
+            bridge_dir=self.bridge_dir,
+        )
         self.assertTrue(r1["ok"], r1)
         self.assertFalse(r1["reused_existing_panel"])
         self.assertEqual(r1["tab_id"], "w1:t2")
@@ -365,18 +385,43 @@ class WorkflowMacroToolTests(unittest.TestCase):
         self.assertIn("--no-focus", tab_creates[0])
         self.assertIn("gemini-shell", tab_creates[0])
 
-        r2 = self._call("herdr_run_shell", {"project_name": "svg-motion-forge", "command": "pytest -q"})
-        self.assertTrue(r2["ok"], r2)
-        self.assertTrue(r2["reused_existing_panel"])
-        self.assertEqual(r2["tab_id"], "w1:t2")
-        self.assertEqual(r2["pane_id"], "w1:p2")
+        # Slow command with fast_wait_ms gracefully hands off to watch-shell without erroring
+        self.mock.shell_completion_delay_sec = 0.45
+        r_handoff = run_in_dedicated_shell(
+            self.mock,
+            project_name="svg-motion-forge",
+            command="node autoloop.mjs step-commit",
+            fast_wait_ms=150,
+            bridge_dir=self.bridge_dir,
+        )
+        self.assertTrue(r_handoff["ok"], r_handoff)
+        self.assertTrue(r_handoff["running"])
+        self.assertTrue(r_handoff["handed_off_to_watch"])
+        self.assertIn("watch-shell", r_handoff["watch_command"])
+
+        settled = watch_shell_job(
+            r_handoff["job_id"],
+            bridge_dir=self.bridge_dir,
+            timeout_ms=3000,
+            poll_ms=50,
+        )
+        self.assertTrue(settled["ok"], settled)
+        self.assertTrue(settled["matched"])
+        self.assertEqual(settled["exit_code"], 0)
+        self.assertEqual(settled["output"], "hello from herdr shell")
+        self.mock.shell_completion_delay_sec = 0.0
 
         self.mock.process_map["w1:p2"] = {
             "pane_id": "w1:p2",
             "shell_pid": 1001,
             "foreground_processes": [{"pid": 2048, "name": "python3", "cmdline": "python3 train.py"}],
         }
-        r3 = self._call("herdr_run_shell", {"project_name": "svg-motion-forge", "command": "ls"})
+        r3 = run_in_dedicated_shell(
+            self.mock,
+            project_name="svg-motion-forge",
+            command="ls",
+            bridge_dir=self.bridge_dir,
+        )
         self.assertFalse(r3["ok"])
         self.assertEqual(r3["error"]["code"], "shell_panel_busy")
 

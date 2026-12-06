@@ -1,4 +1,4 @@
-"""CLI entrypoint for gemini-herdr-mcp (stdio + bridge + watch-agent + Streamable HTTP + doctor)."""
+"""CLI entrypoint for gemini-herdr-mcp (stdio + bridge + watch-agent + watch-shell + Streamable HTTP + doctor)."""
 
 from __future__ import annotations
 
@@ -13,12 +13,15 @@ from typing import List, Optional
 
 from . import __version__
 from .bridge import (
+    DEFAULT_OUTPUT_MAX_CHARS,
     AgentStateMirror,
     HostBridgeClient,
     HostBridgeDaemon,
     default_agent_state_file,
     default_bridge_dir,
+    default_shell_jobs_dir,
     watch_agent_state,
+    watch_shell_job,
 )
 from .cli_runner import HerdrCliError, HerdrCliRunner
 from .config import ServerConfig, detect_real_user_home
@@ -111,6 +114,7 @@ def _run_doctor(config: ServerConfig) -> int:
     tools = build_herdr_tools(runner, event_tap)
     bridge_client = HostBridgeClient()
     state_file = default_agent_state_file()
+    jobs_dir = default_shell_jobs_dir()
 
     report = {
         "version": __version__,
@@ -125,6 +129,8 @@ def _run_doctor(config: ServerConfig) -> int:
         "host_bridge_heartbeat": bridge_client.heartbeat_info(),
         "agent_state_file": str(state_file),
         "agent_state_file_exists": state_file.exists(),
+        "shell_jobs_dir": str(jobs_dir),
+        "shell_jobs_dir_exists": jobs_dir.exists(),
         "tool_count": len(tools),
         "read_only_tool_count": sum(1 for t in tools if t.read_only),
     }
@@ -240,6 +246,25 @@ def _run_watch_agent(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _run_watch_shell(ns: argparse.Namespace) -> int:
+    bdir_arg = getattr(ns, "bridge_dir", None)
+    bdir = Path(os.path.expanduser(bdir_arg)) if bdir_arg else None
+
+    result = watch_shell_job(
+        str(ns.job),
+        bridge_dir=bdir,
+        timeout_ms=int(getattr(ns, "watch_timeout_ms", 1_800_000) or 1_800_000),
+        poll_ms=int(getattr(ns, "poll_ms", 200) or 200),
+        max_chars=int(getattr(ns, "max_chars", DEFAULT_OUTPUT_MAX_CHARS) or DEFAULT_OUTPUT_MAX_CHARS),
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if not result.get("ok"):
+        return 2
+    if result.get("timed_out"):
+        return 124
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="gemini-herdr-mcp",
@@ -297,6 +322,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_watch.add_argument("--bridge-dir", default=None, help="Optional override for bridge directory.")
     p_watch.add_argument("--log-level", default="WARNING", help="Stderr log level.")
 
+    p_watch_sh = subparsers.add_parser(
+        "watch-shell",
+        help="Sandbox-safe local watcher that blocks on jobs/<job_id>.json until a herdr_run_shell command exits.",
+    )
+    p_watch_sh.add_argument("job", help="Shell job_id returned by herdr_run_shell (or path to <job_id>.json).")
+    p_watch_sh.add_argument(
+        "--timeout-ms",
+        dest="watch_timeout_ms",
+        type=int,
+        default=1_800_000,
+        help="Maximum watch duration in ms (default: 1800000 = 30 min).",
+    )
+    p_watch_sh.add_argument(
+        "--poll-ms",
+        type=int,
+        default=200,
+        help="Local file check interval in ms (default: 200).",
+    )
+    p_watch_sh.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_OUTPUT_MAX_CHARS,
+        help=f"Maximum output characters to print in JSON result (default: {DEFAULT_OUTPUT_MAX_CHARS}).",
+    )
+    p_watch_sh.add_argument("--bridge-dir", default=None, help="Optional override for bridge directory.")
+    p_watch_sh.add_argument("--log-level", default="WARNING", help="Stderr log level.")
+
     p_doctor = subparsers.add_parser("doctor", help="Diagnose Herdr binary, socket path, and host bridge.")
     _add_common_flags(p_doctor)
 
@@ -318,6 +370,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if ns.subcommand == "watch-agent":
         return _run_watch_agent(ns)
+
+    if ns.subcommand == "watch-shell":
+        return _run_watch_shell(ns)
 
     runner = HerdrCliRunner(config)
     event_tap = HerdrEventTap(config)

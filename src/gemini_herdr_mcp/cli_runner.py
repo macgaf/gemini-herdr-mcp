@@ -1,17 +1,24 @@
-"""Safe, structured wrapper over the local ``herdr`` CLI."""
+"""Safe, cancellable structured wrapper over the local ``herdr`` CLI."""
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import subprocess
+import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from .config import ServerConfig
 
+ACTIVE_CANCEL_EVENT: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar(
+    "active_cancel_event", default=None
+)
+
 
 class HerdrCliError(RuntimeError):
-    """Raised when a ``herdr`` CLI command returns a non-zero exit code or times out."""
+    """Raised when a ``herdr`` CLI command returns a non-zero exit code, is cancelled, or times out."""
 
     def __init__(
         self,
@@ -43,14 +50,13 @@ class HerdrCliError(RuntimeError):
 
 
 class HerdrCliRunner:
-    """Executes ``herdr`` CLI subcommands with host-resolved socket/config paths."""
+    """Executes ``herdr`` CLI subcommands with host-resolved socket/config paths and cancellation."""
 
     def __init__(self, config: ServerConfig) -> None:
         self.config = config
 
     def build_env(self) -> Dict[str, str]:
         env = os.environ.copy()
-        # Ensure Homebrew and /usr/local are on PATH for child agent helpers (codex, claude, agy, git)
         extra_paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         current_parts = [p for p in env.get("PATH", "").split(":") if p]
         for p in reversed(extra_paths):
@@ -81,24 +87,33 @@ class HerdrCliRunner:
         timeout_ms: Optional[int] = None,
         expect_json: bool = True,
         include_machine: bool = True,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """Run a ``herdr`` command and return a normalized dictionary payload."""
+        effective_cancel = cancel_event or ACTIVE_CANCEL_EVENT.get()
+        if effective_cancel is not None and effective_cancel.is_set():
+            raise HerdrCliError(
+                f"Herdr command cancelled before start: {' '.join(args)}",
+                exit_code=130,
+                code="cancelled",
+                cmd=args,
+            )
+
         effective_timeout_ms = (
             timeout_ms if timeout_ms is not None else self.config.default_timeout_ms
         )
-        # Add 5s grace above Herdr's internal --timeout so Herdr can report clean JSON timeout errors first
-        proc_timeout_sec = max(5.0, (effective_timeout_ms / 1000.0) + 5.0)
+        proc_timeout_sec = max(3.0, (effective_timeout_ms / 1000.0) + 3.0)
         cmd = self.build_base_argv(include_machine=include_machine) + list(args)
 
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 env=self.build_env(),
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=proc_timeout_sec,
             )
         except FileNotFoundError as exc:
             raise HerdrCliError(
@@ -107,19 +122,57 @@ class HerdrCliRunner:
                 code="herdr_binary_not_found",
                 cmd=cmd,
             ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise HerdrCliError(
-                f"Herdr command timed out after {proc_timeout_sec:.1f}s: {' '.join(args)}",
-                exit_code=124,
-                code="timeout",
-                cmd=cmd,
-            ) from exc
 
-        stdout = (proc.stdout or "").strip()
-        stderr = (proc.stderr or "").strip()
+        if effective_cancel is None:
+            try:
+                out_raw, err_raw = proc.communicate(timeout=proc_timeout_sec)
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                proc.communicate()
+                raise HerdrCliError(
+                    f"Herdr command timed out after {proc_timeout_sec:.1f}s: {' '.join(args)}",
+                    exit_code=124,
+                    code="timeout",
+                    cmd=cmd,
+                ) from exc
+        else:
+            deadline = time.monotonic() + proc_timeout_sec
+            out_raw = ""
+            err_raw = ""
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.communicate()
+                    raise HerdrCliError(
+                        f"Herdr command timed out after {proc_timeout_sec:.1f}s: {' '.join(args)}",
+                        exit_code=124,
+                        code="timeout",
+                        cmd=cmd,
+                    )
+                if effective_cancel.is_set():
+                    proc.terminate()
+                    try:
+                        proc.communicate(timeout=0.3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.communicate()
+                    raise HerdrCliError(
+                        f"Herdr command cancelled by client: {' '.join(args)}",
+                        exit_code=130,
+                        code="cancelled",
+                        cmd=cmd,
+                    )
+                try:
+                    out_raw, err_raw = proc.communicate(timeout=min(0.15, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+        stdout = (out_raw or "").strip()
+        stderr = (err_raw or "").strip()
 
         if proc.returncode != 0:
-            # Herdr server errors are emitted as JSON on stderr (or stdout) with exit code 1
             for raw in (stderr, stdout):
                 if raw.startswith("{"):
                     try:
@@ -146,7 +199,7 @@ class HerdrCliRunner:
             )
 
         if not expect_json:
-            return {"ok": True, "text": proc.stdout or ""}
+            return {"ok": True, "text": out_raw or ""}
 
         if not stdout:
             return {"ok": True, "result": {}}

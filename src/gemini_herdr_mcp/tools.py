@@ -1440,6 +1440,9 @@ def build_herdr_tools(
 
     def _herdr_run_shell(args: Dict[str, Any]) -> Dict[str, Any]:
         wait = bool(args.get("wait", True))
+        fast_wait_raw = args.get("_fast_wait_ms")
+        fast_wait_ms = int(fast_wait_raw) if isinstance(fast_wait_raw, int) and fast_wait_raw > 0 else None
+        max_chars = int(args.get("max_chars") or 16_000)
         return run_in_dedicated_shell(
             runner,
             project_name=str(args["project_name"]),
@@ -1449,6 +1452,8 @@ def build_herdr_tools(
             wait=wait,
             timeout_ms=int(args.get("timeout_ms") or 120_000),
             lines=int(args.get("lines") or 200),
+            fast_wait_ms=fast_wait_ms,
+            max_chars=max_chars,
         )
 
     tools.append(
@@ -1461,7 +1466,8 @@ def build_herdr_tools(
                 "matching 'project_name': stops with 'workspace_not_found' if the space does not exist; reuses "
                 "the shell pane inside the existing 'gemini-shell' tab if idle (or stops with 'shell_panel_busy' "
                 "if a foreground process is still running); creates a new background 'gemini-shell' tab on first "
-                "use; executes 'command' and returns 'exit_code' and output."
+                "use; executes 'command' and tracks completion in '/private/tmp/.../jobs/<job_id>.json'. "
+                "Pass wait=false for long-running scripts (>8s) and watch locally via 'gemini-herdr-mcp watch-shell <job_id>'."
             ),
             input_schema=_schema(
                 {
@@ -1483,7 +1489,7 @@ def build_herdr_tools(
                     },
                     "wait": {
                         "type": "boolean",
-                        "description": "Wait for completion and return exit_code + output (default true; set false for background servers).",
+                        "description": "Set false for commands >8s to return job_id + watch_command immediately without blocking MCP (default true; auto-hands off after ~8s in Local MCP).",
                     },
                     "timeout_ms": {
                         "type": "integer",
@@ -1492,6 +1498,10 @@ def build_herdr_tools(
                     "lines": {
                         "type": "integer",
                         "description": "Number of output lines to read back (default 200).",
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum characters of command output returned inline (default 16000; full log saved to log_file).",
                     },
                 },
                 required=["project_name", "command"],

@@ -1,10 +1,10 @@
 ---
 name: herdr
-description: Route external coding agent tasks (claude, codex, agy, grok, etc.) and local script or shell command executions into project-matched Herdr panels via the connected Herdr MCP server in the Gemini desktop app, keeping agent session names synchronized 1:1 with the Gemini session title plus a 3-letter suffix, isolating shell commands in a dedicated gemini-shell tab, and using in-turn chained event-mirror watching for long-running agent tasks without losing the desktop bridge. Use whenever the user asks to delegate work or reviews to claude, codex, agy, grok, or another CLI agent, asks to run a script, test suite, build, or terminal command on a local project, or mentions Herdr spaces or panels.
+description: Route external coding agent tasks (claude, codex, agy, grok, etc.) and local script or shell command executions into project-matched Herdr panels via the connected Herdr MCP server in the Gemini desktop app, keeping agent session names synchronized 1:1 with the Gemini session title plus a 3-letter suffix, isolating shell commands in a dedicated gemini-shell tab, and using in-turn chained watch-agent and watch-shell mirrors for long-running tasks without blocking MCP or losing the desktop bridge. Use whenever the user asks to delegate work or reviews to claude, codex, agy, grok, or another CLI agent, asks to run a script, test suite, build, or terminal command on a local project, or mentions Herdr spaces or panels.
 ---
 # herdr
 
-Bind external coding agent delegation and local script execution in the Gemini desktop app to dedicated, reusable panels inside the matching Herdr project space, isolating script/command runs inside a dedicated standalone `gemini-shell` tab (never splitting the user's current tab), keeping every agent's session name synchronized with the current Gemini session name plus a 3-letter anti-collision code, prompting the user at most once per category per session, and waiting for long-running agent tasks directly inside the desktop turn via chained local event-mirror checks without triggering MCP short-timeout loops or losing Mac bridge access.
+Bind external coding agent delegation and local script execution in the Gemini desktop app to dedicated, reusable panels inside the matching Herdr project space, isolating script/command runs inside a dedicated standalone `gemini-shell` tab (never splitting the user's current tab), keeping every agent's session name synchronized with the current Gemini session name plus a 3-letter anti-collision code, prompting the user at most once per category per session, and waiting for long-running agent or shell tasks directly inside the desktop turn via chained local `watch-agent` / `watch-shell` checks without triggering ~13.5s MCP timeouts or losing Mac bridge access.
 
 ## When to Use
 
@@ -54,10 +54,10 @@ Every external CLI agent (`codex`, `claude`, `agy`, `grok`, etc.) invoked during
    - **Do NOT create a new space automatically.**
    - Present the currently available Herdr spaces to the user and ask whether they want you to create the `<project_name>` space (`workspace_create` with `focus: false`) or use one of the existing spaces.
 
-### 5. Execute External Agent Delegation + In-Turn Chained Event-Mirror Watch (When Decision A = Use Herdr)
+### 5. Execute External Agent Delegation + In-Turn Chained `watch-agent` (When Decision A = Use Herdr)
 
 **Two critical runtime rules in Gemini for macOS**:
-1. **Never block inside MCP `agent_prompt --wait` / `agent_wait` / `events_wait`** for long tasks: Gemini's MCP call timeout (~13.5s) cuts off long waits and burns ~67 steps for a 15-minute review.
+1. **Never block inside MCP `agent_prompt --wait` / `agent_wait` / `pane_wait_output` / `events_wait`** for long tasks: Gemini's Local MCP call timeout (~13.5s) cuts off long waits and can trigger `Something went wrong. Please try again later.`
 2. **Never delegate local Herdr watching or reading to `invoke_subagent`**: `invoke_subagent` spawns in Google's cloud container without the Mac desktop client bridge (`client:*` and Local MCP `herdr-*` are unavailable there, causing immediate exit), and its `<Automated subagent execution update>` wakeup turn also runs in the cloud without Mac bridge access. Always stay inside the **active user-initiated Mac desktop turn**.
 
 #### Phase A: Non-Blocking Dispatch (`wait: false`)
@@ -76,50 +76,43 @@ Every external CLI agent (`codex`, `claude`, `agy`, `grok`, etc.) invoked during
      - If idle/done and `label != "<agent_kind> · <session_name>"`: send reset slash command (`codex`/`grok`: `/new`, `claude`/`agy`: `/clear`) with `wait: false`, then `agent_prompt` (`"/rename <session_name>"`, `wait: false`), then `pane_rename`.
   3. Record `submitted_at` (current Unix epoch seconds **before** or at submission), call `agent_prompt` (`target`, `text: <prompt>`, **`wait: false`**), and build `watch_command`: `/opt/homebrew/bin/gemini-herdr-mcp watch-agent <pane_id> --after-ts <submitted_at>`.
 
-#### Phase B: In-Turn Chained Event-Mirror Watch (3 Minutes per Step, Instant Early Wakeup)
+#### Phase B: In-Turn Chained Local Watcher (3 Minutes per Step, Instant Early Wakeup)
 
-The host `launchd` bridge mirrors Herdr's live `pane_agent_status_changed` socket events into `/private/tmp/gemini-herdr-mcp-bridge-<uid>/agents.json` within milliseconds. `watch-agent` reads only that local `/private/tmp` file and exits immediately on `idle`, `done`, or `blocked`:
+Use this exact helper pattern for **both** `watch-agent` and `watch-shell`:
 
 1. **Start the local watcher**: Call `client:run_command` (`RequiresNetworkAccess: false`, `WaitMsBeforeAsync: 10000`) with `watch_command`.
-   - If the agent finishes within 10s, `run_command` returns `exit_code: "0"` directly; proceed straight to Step 3.
+   - If the task finishes within 10s, `run_command` returns `exit_code: "0"` directly with JSON `stdout`.
 2. **Wait via 4x chained `command_status` per reasoning step** (when `run_command` returns `status: "background"` and `command_id`):
    - In a **single model step**, emit **4 sequential `client:command_status` calls** on `command_id`:
-     - Call 1: `WaitDurationSeconds: 45`, `OutputCharacterCount: 2000`
-     - Call 2: `WaitDurationSeconds: 45`, `OutputCharacterCount: 2000`, `waitForPreviousTools: true`
-     - Call 3: `WaitDurationSeconds: 45`, `OutputCharacterCount: 2000`, `waitForPreviousTools: true`
-     - Call 4: `WaitDurationSeconds: 45`, `OutputCharacterCount: 2000`, `waitForPreviousTools: true`
-   - **Why this works cleanly**:
-     - While `watch-agent` is still running, each single model step covers **`4 × 45s = 180s` (3 full minutes)**—a 15-minute Codex deep review uses **only 5 steps** (out of 120), and a 30-minute task uses **only 10 steps**.
-     - The moment `watch-agent` exits (for example during Call 2), that call returns **early** with `status: "done"` and `stdout` containing the JSON result; any remaining calls in the chain (Calls 3–4) immediately return `"Command not found"` in **0ms** without blocking because the completed background handle was already reaped.
+     - Call 1: `WaitDurationSeconds: 45`, `OutputCharacterCount: 4000`
+     - Call 2: `WaitDurationSeconds: 45`, `OutputCharacterCount: 4000`, `waitForPreviousTools: true`
+     - Call 3: `WaitDurationSeconds: 45`, `OutputCharacterCount: 4000`, `waitForPreviousTools: true`
+     - Call 4: `WaitDurationSeconds: 45`, `OutputCharacterCount: 4000`, `waitForPreviousTools: true`
+   - Each single model step covers **`4 × 45s = 180s` (3 full minutes)** with **zero MCP calls**. The moment `watch-agent` or `watch-shell` exits, that call wakes early with `status: "done"`, and any remaining calls in the chain return immediately in 0ms.
    - Repeat another 4x chained step until one of the calls returns `status: "done"`.
-3. **Read agent output immediately in the same desktop turn** (with Mac bridge still attached):
-   - Parse `stdout` from the `status: "done"` response:
-     - If `status == "blocked"` (`needs_user_action: true`): call `agent_read` (`target`, `source: "recent-unwrapped"`, `lines: 60`) via Herdr MCP and present the approval prompt details to the user so they can approve it in Herdr.
-     - If `status` is `"idle"` or `"done"`: call `agent_read` (`target`, `source: "recent-unwrapped"`, `lines: 250`) via Herdr MCP and proceed directly with code fixes, verification, or summarizing findings.
+3. **Read agent output immediately** (for `watch-agent`):
+   - If `status == "blocked"` (`needs_user_action: true`): call `agent_read` (`target`, `source: "recent-unwrapped"`, `lines: 60`) and show the approval prompt to the user.
+   - If `status` is `"idle"` or `"done"`: call `agent_read` (`target`, `source: "recent-unwrapped"`, `lines: 250`) and continue.
 
-### 6. Execute Scripts and Commands (When Decision B = Use Herdr)
+### 6. Execute Scripts and Commands + `watch-shell` (When Decision B = Use Herdr)
 
 Keep all script and command executions bound to a **dedicated standalone tab** labeled `gemini-shell` (with its root shell panel also labeled `gemini-shell`) inside the project's Herdr space—**never split (`pane_split`) an existing tab** for `gemini-shell`:
 
-- **Preferred single-call path (`herdr_run_shell` available)**:
-  Call `client:execute_mcp` (`ServerName`: the connected `herdr*` server name, `ToolName`: `"herdr_run_shell"`, `destructiveHint`: `false`) with `project_name`, `cwd`, `command`, `panel_label: "gemini-shell"`, and `wait: true` (set `wait: false` only for long-running background dev servers).
-  - Reuses the non-agent shell panel inside the existing `gemini-shell` tab, or creates a new standalone `gemini-shell` tab (`focus: false`) on first use without splitting the active tab.
-  - If it returns `workspace_not_found`: stop and ask the user per Step 4.
-  - If it returns `shell_panel_busy`: **stop and inform the user** that a foreground process is still running in `gemini-shell`; wait until it finishes before sending the next command.
+- **Preferred path (`herdr_run_shell` + `watch-shell`)**:
+  - **Quick commands (`<= 8s`, e.g. `git status`, quick unit check)**: Call `herdr_run_shell` with `project_name`, `cwd`, `command`, `panel_label: "gemini-shell"`, and `wait: true`. If it finishes within ~8s, `exit_code` and `output` return directly; if it takes longer, `herdr_run_shell` automatically hands off cleanly with `running: true` and `watch_command` instead of timing out MCP.
+  - **Long-running scripts, builds, tests, or G5 benchmarks (`> 8s`)**: Call `herdr_run_shell` with **`wait: false`**. It dispatches immediately in `< 1s` and returns `job_id`, `log_file`, and `watch_command` (`/opt/homebrew/bin/gemini-herdr-mcp watch-shell <job_id>`). Then run `watch_command` via Phase B (`client:run_command` + 4x chained `command_status(WaitDurationSeconds: 45)`): `watch-shell` wakes within milliseconds of script exit and prints JSON with `exit_code`, `output`, and `log_file`.
+  - If `herdr_run_shell` returns `workspace_not_found`: stop and ask the user per Step 4.
+  - If `herdr_run_shell` returns `shell_panel_busy`: **stop and wait** (or watch the active `job_id` first) before sending the next command.
 
-- **Atomic fallback path (if `herdr_run_shell` is not yet listed on the running MCP server)**:
-  1. Verify the matching `workspace_id` via `workspace_list` (stop and ask if missing).
-  2. Call `tab_list` (`workspace_id`) and `pane_list` (`workspace_id`), and look for an existing tab with `label == "gemini-shell"` containing a non-agent shell pane:
-     - If found: call `pane_process_info` (`pane_id`) to confirm no non-shell foreground job is running (stop and inform the user if busy), then reuse `pane_id`.
-     - If absent (even if an older split `gemini-shell` pane exists inside another multi-pane tab): call `tab_create` (`workspace_id`, `cwd`, `label: "gemini-shell"`, `focus: false`) to open a dedicated tab, resolve its root `pane_id` (from `result.pane.pane_id` or via `pane_list` filtered by the new `tab_id`), and call `pane_rename` (`pane_id: <new_pane_id>`, `label: "gemini-shell"`). **Never call `pane_split` for `gemini-shell`.**
-  3. Send the command with an exit-code sentinel via `pane_run`, wait on the sentinel via `pane_wait_output`, and read the output via `pane_read` (`source: "recent-unwrapped"`).
+- **Atomic fallback path (if `herdr_run_shell` is not listed in `<mcp_servers>`)**:
+  1. Verify `workspace_id` via `workspace_list` (stop and ask if missing), then find or create the standalone `gemini-shell` tab via `tab_list` / `tab_create` (`label: "gemini-shell"`, `focus: false`) + `pane_rename` (**never `pane_split`**). Confirm idle via `pane_process_info`.
+  2. For long commands (`> 8s`), **never poll `pane_wait_output` in a loop**: wrap the command so it writes its exit code to a `/private/tmp/herdr-job-<tag>.done` file (or redirect output to a file), dispatch via `pane_run`, and wait on that `/private/tmp` file via `client:run_command` + 4x chained `command_status(45s)`. Only use `pane_wait_output` (`timeout_ms: 8000`) for short `< 8s` commands.
 
 ## Gotchas
 
 - **Dedicated tab for shell commands**: Always isolate `gemini-shell` in its own standalone tab via `tab_create` (`label: "gemini-shell"`, `focus: false`) rather than splitting the user's active tab with `pane_split`.
-- **Never use `invoke_subagent` for local Herdr tasks**: Gemini's background subagents and their automated wakeup turns execute in Google's cloud environment without the Mac desktop bridge (`client:*` / Local MCP). Always run `watch-agent` with 4x chained `command_status(WaitDurationSeconds: 45, waitForPreviousTools: true)` directly inside the desktop turn.
-- **Never poll MCP `agent_wait` / `events_wait` in a short loop**: Always dispatch with `wait: false` and watch `/private/tmp/gemini-herdr-mcp-bridge-<uid>/agents.json` via `gemini-herdr-mcp watch-agent`.
-- **Never pass `wait: true` on local TUI slash commands (`/new`, `/clear`, `/rename`)**: Those commands execute instantly inside the terminal UI without entering LLM `working` state, so `wait: true` would fail after 5 seconds with `agent_prompt_stalled`. Always submit slash commands with `wait: false`.
-- **Never clobber busy or blocked panels**: Sending input to an agent in `blocked` state fails with `agent_blocked`, and typing into a busy shell corrupts stdin. Always stop and report when the target panel is busy or waiting on an approval dialog.
-- **Preserve user focus**: Always keep `focus: false` when creating tabs or splitting panes so Herdr never steals terminal focus while the user is working.
-- **Avoid closing user topology**: Never call `pane_close`, `tab_close`, or `workspace_close` unless the user explicitly asks to close a specific item.
+- **Never block MCP on long shell commands or poll `pane_wait_output` repeatedly**: Always use `herdr_run_shell` (`wait: false`) + `gemini-herdr-mcp watch-shell <job_id>` (or `/private/tmp` sentinel file watching in atomic fallback) with 4x chained `command_status(45s)`.
+- **Never use `invoke_subagent` for local Herdr tasks**: Gemini's background subagents and their automated wakeup turns execute in Google's cloud environment without the Mac desktop bridge (`client:*` / Local MCP).
+- **Never pass `wait: true` on local TUI slash commands (`/new`, `/clear`, `/rename`)**: Always submit slash commands with `wait: false`.
+- **Never clobber busy or blocked panels**: Always stop and report (or finish watching the active job) when the target panel is busy or waiting on an approval dialog.
+- **Preserve user focus & topology**: Always keep `focus: false` when creating tabs or splitting panes, and never call `pane_close`, `tab_close`, or `workspace_close` unless explicitly requested.

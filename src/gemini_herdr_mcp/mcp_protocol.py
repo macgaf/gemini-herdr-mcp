@@ -1,16 +1,18 @@
-"""MCP JSON-RPC 2.0 protocol dispatcher with multi-version negotiation and sandbox bridge."""
+"""MCP JSON-RPC 2.0 protocol dispatcher with compact responses, cancellation, and sandbox bridge."""
 
 from __future__ import annotations
 
 import json
 import logging
 import os
+import threading
 import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
-from .bridge import HostBridgeClient
+from .bridge import DEFAULT_OUTPUT_MAX_CHARS, HostBridgeClient, clamp_output_text
+from .cli_runner import ACTIVE_CANCEL_EVENT
 
 logger = logging.getLogger("gemini_herdr_mcp")
 
@@ -78,8 +80,47 @@ def _is_sandbox_permission_error(output_or_exc: Any) -> bool:
     )
 
 
+def _bound_dict_outputs(payload: Dict[str, Any], max_chars: int = DEFAULT_OUTPUT_MAX_CHARS) -> Dict[str, Any]:
+    """Ensure large string fields ('text', 'output', 'recent_screen') stay bounded inside MCP frames."""
+    updated: Optional[Dict[str, Any]] = None
+    for key in ("text", "output", "recent_screen"):
+        val = payload.get(key)
+        if isinstance(val, str) and len(val) > max_chars:
+            if updated is None:
+                updated = dict(payload)
+            clamped, was_trunc, total_len = clamp_output_text(val, max_chars=max_chars)
+            updated[key] = clamped
+            updated[f"{key}_truncated"] = was_trunc
+            updated[f"{key}_total_chars"] = total_len
+    return updated if updated is not None else payload
+
+
+def _build_compact_content_text(output: Dict[str, Any]) -> str:
+    """Avoid duplicating multi-kilobyte terminal transcripts in both content[0].text and structuredContent."""
+    raw = json.dumps(output, ensure_ascii=False, separators=(",", ":"))
+    if len(raw) <= 2_048:
+        return raw
+
+    # When structuredContent already carries the full payload, emit a compact summary in content[0].text
+    # (or pure text when the dict is a simple {"ok": True, "text": "..."} read envelope) so wire size
+    # does not double across long sessions.
+    if set(output.keys()) <= {"ok", "text", "text_truncated", "text_total_chars"} and isinstance(
+        output.get("text"), str
+    ):
+        return output["text"]
+
+    summary: Dict[str, Any] = {}
+    for k, v in output.items():
+        if k in ("output", "text", "recent_screen") and isinstance(v, str) and len(v) > 1_200:
+            summary[k] = v[-1_200:]
+            summary[f"{k}_summary_note"] = f"tail 1200 of {len(v)} chars (full field in structuredContent)"
+        else:
+            summary[k] = v
+    return json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+
+
 class McpDispatcher:
-    """Stateless/session-compatible JSON-RPC 2.0 MCP request router."""
+    """Concurrent-safe JSON-RPC 2.0 MCP request router with cancellation tracking."""
 
     def __init__(
         self,
@@ -100,8 +141,8 @@ class McpDispatcher:
         self.bridge_client = bridge_client or (HostBridgeClient() if enable_bridge_fallback else None)
         self.instructions = instructions or (
             "Control and inspect local Herdr workspaces, tabs, panes, coding agents, and live lifecycle events. "
-            "Prefer workspace_list / agent_list for discovery, agent_prompt (or agent_dispatch_and_read) to delegate tasks "
-            "to idle agents, and agent_read (with source='recent-unwrapped') to inspect terminal output."
+            "For long-running agent or shell tasks, dispatch with wait=false (herdr_delegate_agent or herdr_run_shell) "
+            "and watch completion locally via 'gemini-herdr-mcp watch-agent' or 'gemini-herdr-mcp watch-shell'."
         )
         self._all_tools = list(tools)
         self._tool_map: Dict[str, ToolDefinition] = {
@@ -109,6 +150,8 @@ class McpDispatcher:
             for t in self._all_tools
             if (not read_only_mode or t.read_only)
         }
+        self._cancel_lock = threading.Lock()
+        self._active_requests: Dict[Any, threading.Event] = {}
 
     @property
     def visible_tools(self) -> List[ToolDefinition]:
@@ -119,7 +162,21 @@ class McpDispatcher:
             return requested
         return DEFAULT_PROTOCOL_VERSION
 
-    def execute_tool_direct(self, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    def cancel_request(self, request_id: Any) -> bool:
+        with self._cancel_lock:
+            ev = self._active_requests.get(request_id)
+            if ev is not None:
+                ev.set()
+                return True
+        return False
+
+    def execute_tool_direct(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
         """Execute a tool directly on this process (used by both direct mode and HostBridgeDaemon)."""
         tool = self._tool_map.get(tool_name)
         if tool is None:
@@ -127,9 +184,12 @@ class McpDispatcher:
                 "ok": False,
                 "error": {"code": "unknown_tool", "message": f"Unknown tool: {tool_name}"},
             }
+        max_chars = int(arguments.get("max_chars") or DEFAULT_OUTPUT_MAX_CHARS)
+        token = ACTIVE_CANCEL_EVENT.set(cancel_event)
         try:
             out = tool.handler(arguments)
-            return out if isinstance(out, dict) else {"ok": True, "text": str(out)}
+            norm = out if isinstance(out, dict) else {"ok": True, "text": str(out)}
+            return _bound_dict_outputs(norm, max_chars=max_chars)
         except Exception as exc:
             if hasattr(exc, "to_dict"):
                 return exc.to_dict()
@@ -140,6 +200,8 @@ class McpDispatcher:
                     "message": str(exc),
                 },
             }
+        finally:
+            ACTIVE_CANCEL_EVENT.reset(token)
 
     def handle_message(self, payload: Any) -> Optional[Any]:
         """Process a single JSON-RPC message or batch; returns None for pure notifications."""
@@ -171,11 +233,19 @@ class McpDispatcher:
             return self._error(req_id, -32600, "Missing or invalid method")
 
         if not has_id:
+            if method == "notifications/cancelled" and isinstance(params, dict):
+                target_id = params.get("requestId")
+                if target_id is not None:
+                    self.cancel_request(target_id)
             logger.debug("Received MCP notification: %s", method)
             return None
 
         if not isinstance(params, dict):
             return self._error(req_id, -32602, "Invalid params: expected JSON object")
+
+        cancel_ev = threading.Event()
+        with self._cancel_lock:
+            self._active_requests[req_id] = cancel_ev
 
         try:
             if method == "initialize":
@@ -208,7 +278,10 @@ class McpDispatcher:
                 )
 
             if method == "tools/call":
-                return self._handle_tools_call(req_id, params)
+                resp = self._handle_tools_call(req_id, params, cancel_ev)
+                if cancel_ev.is_set():
+                    return None
+                return resp
 
             if method == "resources/list":
                 return self._result(req_id, {"resources": []})
@@ -229,6 +302,9 @@ class McpDispatcher:
         except Exception as exc:
             logger.error("Unhandled error in MCP method %s: %s\n%s", method, exc, traceback.format_exc())
             return self._error(req_id, -32603, f"Internal error: {exc}")
+        finally:
+            with self._cancel_lock:
+                self._active_requests.pop(req_id, None)
 
     def _should_prefer_bridge(self, tool_name: str) -> bool:
         """Route directly to host bridge when running inside a sandbox that hides herdr.sock."""
@@ -241,23 +317,38 @@ class McpDispatcher:
         except OSError:
             return True
 
-    def _format_tool_output(self, req_id: Any, output: Any) -> Dict[str, Any]:
-        is_err = isinstance(output, dict) and output.get("ok") is False
-        text = (
-            output
-            if isinstance(output, str)
-            else json.dumps(output, ensure_ascii=False, indent=2)
-        )
-        result_payload: Dict[str, Any] = {
-            "content": [{"type": "text", "text": text}],
-            "isError": is_err,
-        }
+    def _format_tool_output(
+        self,
+        req_id: Any,
+        output: Any,
+        *,
+        max_chars: int = DEFAULT_OUTPUT_MAX_CHARS,
+    ) -> Dict[str, Any]:
         if isinstance(output, dict):
-            result_payload["structuredContent"] = output
-        return self._result(req_id, result_payload)
+            bounded = _bound_dict_outputs(output, max_chars=max_chars)
+            is_err = bounded.get("ok") is False
+            text = _build_compact_content_text(bounded)
+            result_payload: Dict[str, Any] = {
+                "content": [{"type": "text", "text": text}],
+                "isError": is_err,
+                "structuredContent": bounded,
+            }
+            return self._result(req_id, result_payload)
+
+        clamped_str, _, _ = clamp_output_text(str(output), max_chars=max_chars)
+        return self._result(
+            req_id,
+            {
+                "content": [{"type": "text", "text": clamped_str}],
+                "isError": False,
+            },
+        )
 
     def _handle_tools_call(
-        self, req_id: Any, params: Dict[str, Any]
+        self,
+        req_id: Any,
+        params: Dict[str, Any],
+        cancel_ev: threading.Event,
     ) -> Dict[str, Any]:
         tool_name = params.get("name")
         if not isinstance(tool_name, str) or not tool_name:
@@ -284,10 +375,15 @@ class McpDispatcher:
         else:
             return self._error(req_id, -32602, "Invalid tool 'arguments': expected JSON object")
 
-        if self._should_prefer_bridge(tool_name) and self.bridge_client is not None:
-            bridged = self.bridge_client.call_tool(tool_name, arguments)
-            return self._format_tool_output(req_id, bridged)
+        max_chars = int(arguments.get("max_chars") or DEFAULT_OUTPUT_MAX_CHARS)
 
+        if self._should_prefer_bridge(tool_name) and self.bridge_client is not None:
+            bridged = self.bridge_client.call_tool(
+                tool_name, arguments, cancel_event=cancel_ev
+            )
+            return self._format_tool_output(req_id, bridged, max_chars=max_chars)
+
+        token = ACTIVE_CANCEL_EVENT.set(cancel_ev)
         try:
             output = tool.handler(arguments)
             if (
@@ -297,12 +393,16 @@ class McpDispatcher:
                 and _is_sandbox_permission_error(output)
                 and self.bridge_client.is_alive()
             ):
-                output = self.bridge_client.call_tool(tool_name, arguments)
-            return self._format_tool_output(req_id, output)
+                output = self.bridge_client.call_tool(
+                    tool_name, arguments, cancel_event=cancel_ev
+                )
+            return self._format_tool_output(req_id, output, max_chars=max_chars)
         except Exception as exc:
             if self.bridge_client is not None and _is_sandbox_permission_error(exc):
-                bridged = self.bridge_client.call_tool(tool_name, arguments)
-                return self._format_tool_output(req_id, bridged)
+                bridged = self.bridge_client.call_tool(
+                    tool_name, arguments, cancel_event=cancel_ev
+                )
+                return self._format_tool_output(req_id, bridged, max_chars=max_chars)
             err_body = (
                 exc.to_dict()
                 if hasattr(exc, "to_dict")
@@ -314,7 +414,9 @@ class McpDispatcher:
                     },
                 }
             )
-            return self._format_tool_output(req_id, err_body)
+            return self._format_tool_output(req_id, err_body, max_chars=max_chars)
+        finally:
+            ACTIVE_CANCEL_EVENT.reset(token)
 
     @staticmethod
     def _result(req_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:

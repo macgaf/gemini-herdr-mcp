@@ -9,7 +9,7 @@
 - **100% 扁平化 Gemini 兼容 Schema**：全部 **44 个工具**严格剔除 Pydantic 常见的 `anyOf`、`oneOf`、`$defs` 与 `null` 联合类型，确保通过 Gemini MCP 工具 Schema 清洗校验，并完整标注 `readOnlyHint` 与 `destructiveHint` 权限提示。
 - **单次调用完成面板绑定与复用（3 个高层宏工具）**：在原版 41 个原子工具基础上新增 `herdr_delegate_agent`（同名 Space 下 Agent 面板利旧/新建并投递读回）、`herdr_run_shell`（同名 Space 下独立 `gemini-shell` 标签页利旧/新建并带退出码执行脚本，不切分当前标签页）与 `agent_dispatch_and_read`，大幅减少客户端运行时确认次数。
 - **双模传输（`stdio` + `Streamable HTTP` & OAuth 2.1）**：除桌面本地 `stdio` 外，内置符合 [Google Connected Apps MCP 指南](https://developers.google.com/connected-apps/mcp) 与 [OAuth 2.1 实现规范](https://developers.google.com/connected-apps/mcp/oauth?hl=zh-cn) 的 Streamable HTTP 服务端（支持 `.well-known` 发现、RFC 7591 动态客户端注册、PKCE `S256`、终端 6 位一次性动态 PIN 配对与标准 `HTTP 302` 回调，参见 [302 回调兼容性说明](https://github.com/naoyagamiai/gemini-spark-mcp-oauth-compat)）。
-- **实时事件镜像 + 沙盒安全监听（`watch-agent`）**：后台 `launchd` 桥接进程将 [Herdr Socket API](https://herdr.dev/tui/docs/socket-api/) 推送的 `pane.agent_status_changed` 事件毫秒级镜像写入 `/private/tmp/gemini-herdr-mcp-bridge-<uid>/agents.json`，配合 `gemini-herdr-mcp watch-agent` 沙盒只读监听与主会话单步链式 `command_status` 等待（单步覆盖 3 分钟，完成毫秒级提前返回），彻底消除长耗时任务（如 15 分钟深度复审）触发 MCP 短超时轮询、烧光步数配额或云端子任务断连的问题。
+- **双通道取餐叫号器（`watch-agent` + `watch-shell`）与并发快慢隔离**：并发 `stdio` 总机消除单请求队头阻塞，宿主桥接将快查询与慢等待拆分至独立线程池并支持超时取消；Agent 事件毫秒级镜像至 `agents.json`（`watch-agent`），长耗时 Shell 脚本原子落盘至 `jobs/<job_id>.json`（`watch-shell`，超过 8s 自动优雅转后台监听），并对 MCP 回包做去重瘦身与字节封顶，彻底根治长会话断连与 `Something went wrong` 报错。
 
 ## 架构原理
 
@@ -108,7 +108,10 @@ gemini-herdr-mcp --transport stdio
 # 沙盒安全监听指定 Agent 面板状态镜像（到达 idle/done/blocked 立即退出，零 MCP 超时）
 gemini-herdr-mcp watch-agent <pane_id_or_name> --after-ts <unix_ts>
 
-# 诊断本机 herdr 二进制、套接字状态、宿主桥接心跳及 agents.json 镜像
+# 沙盒安全监听指定后台 Shell 任务（脚本退出后毫秒级返回 exit_code 与输出，零 MCP 超时）
+gemini-herdr-mcp watch-shell <job_id>
+
+# 诊断本机 herdr 二进制、套接字状态、宿主桥接心跳、agents.json 镜像与 jobs/ 目录
 gemini-herdr-mcp doctor
 
 # 打印可直接粘贴的本地 MCP 与 Cloud MCP 配置模板
@@ -178,16 +181,16 @@ gemini-herdr-mcp/
 ├── scripts/build_standalone.py   # 将 src/ 打包为独立可执行文件的构建脚本
 ├── src/gemini_herdr_mcp/
 │   ├── config.py                 # 真实用户目录反查与二进制/套接字自动发现
-│   ├── cli_runner.py             # Herdr CLI 子进程封装与结构化错误解析
+│   ├── cli_runner.py             # 支持取消中断的 Herdr CLI 子进程封装
 │   ├── event_tap.py              # 非阻塞 Unix Socket 实时事件订阅缓冲器
 │   ├── tools.py                  # 44 个扁平化 Gemini 兼容 Schema 工具实现
-│   ├── workflows.py              # 同名 Space 匹配、Agent 面板与专用 Shell 面板复用编排
-│   ├── bridge.py                 # 穿透 macOS 本地 MCP 沙盒的宿主桥接守护进程与客户端
-│   ├── mcp_protocol.py           # JSON-RPC 2.0 多版本协商与自动沙盒桥接路由
-│   ├── stdio_server.py           # 兼容换行分隔与 Content-Length 帧的 stdio 传输层
+│   ├── workflows.py              # 同名 Space 匹配、Agent 面板与独立 Shell 标签页任务编排
+│   ├── bridge.py                 # 快慢双池隔离宿主桥接、取消清理、Agent 与 Shell 状态镜像
+│   ├── mcp_protocol.py           # JSON-RPC 2.0 路由、取消处理与回包去重瘦身
+│   ├── stdio_server.py           # 并发非阻塞 stdio 传输层（零队头阻塞）
 │   ├── oauth_provider.py         # OAuth 2.1 + PKCE (S256) + DCR 状态与令牌引擎
 │   ├── http_server.py            # Streamable HTTP 与终端动态 PIN 配对服务
-│   └── cli.py                    # 统一命令行入口 (serve / bridge / doctor / print-config)
+│   └── cli.py                    # 统一命令行入口 (serve / bridge / watch-agent / watch-shell / doctor)
 ├── skills/herdr/SKILL.md         # Gemini App 配套自定义技能定义（可直接在 Gemini 设置 → Skills 导入）
 ├── tests/                        # 单元与全链路联调测试套件
 ├── install.sh                    # macOS 一键安装二进制与 launchd 桥接服务

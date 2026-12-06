@@ -179,6 +179,7 @@ print("  Herdr server: " + server_state)
 print("  Herdr socket: " + ("accessible" if d.get("direct_socket_accessible") else "not accessible"))
 print("  Host bridge: " + ("running" if d.get("host_bridge_alive") else "not confirmed"))
 print("  Agent mirror: " + ("ready (agents.json)" if d.get("agent_state_file_exists") else "pending"))
+print("  Shell jobs dir: " + ("ready (jobs/)" if d.get("shell_jobs_dir_exists") else "pending"))
 print("  MCP tools: {0} ({1} read-only)".format(
     d.get("tool_count", 0), d.get("read_only_tool_count", 0)
 ))
