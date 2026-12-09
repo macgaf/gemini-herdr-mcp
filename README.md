@@ -1,3 +1,5 @@
+![gemini-herdr-mcp 架构图](assets/banner.jpg)
+
 # gemini-herdr-mcp
 
 专为 **Google Gemini App**（同时适配 macOS 端 **本地 MCP** 与跨端 **Cloud MCP**）打造的本机 [Herdr](https://herdr.dev/) MCP 服务端。项目完整覆盖并增强自 [frysquint/herdr-mcp](https://github.com/frysquint/herdr-mcp)（参见 [Glama 工具目录](https://glama.ai/mcp/servers/frysquint/herdr-mcp)），让 Gemini 能够直接发现、启动、编排本机 Herdr 工作区中的 `codex`、`claude`、`agy` 等终端编码 Agent，并读取输出或监听实时状态事件。
